@@ -7,6 +7,7 @@ import {
   ChevronRight,
   FileText,
   FolderOpen,
+  Layers,
   Loader2,
   Maximize2,
   PanelLeftClose,
@@ -17,7 +18,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import type { ExplorationSession } from '../engine/sessionTypes'
-import type { AtelierNotebook } from '../services/atelierDb'
+import type { AtelierNotebook, AtelierPage } from '../services/atelierDb'
 import { listPages } from '../services/atelierDb'
 import { renderAtelierPageToDataUrl } from '../utils/canvasRenderer'
 import { MathMarkdown } from './MathMarkdown'
@@ -32,14 +33,20 @@ export interface FullscreenSplitPaneProps {
   usingChallenge: boolean
   missionContent: ReactNode
   notebooks: AtelierNotebook[]
+  activeNotebook: AtelierNotebook | null
+  pages: AtelierPage[]
+  activePageId: string
+  onSelectPage: (pageId: string) => void
+  onOpenNotebookPage?: (notebookId: string, pageId: string) => void
   onClose: () => void
 }
 
-type SplitTab = 'mission' | 'cours' | 'pdf'
+type SplitTab = 'pages' | 'mission' | 'cours' | 'pdf'
 
 interface RenderedRefPage {
   pageNum: number
   src: string
+  pageId?: string
 }
 
 export function FullscreenSplitPane({
@@ -47,6 +54,11 @@ export function FullscreenSplitPane({
   usingChallenge,
   missionContent,
   notebooks,
+  activeNotebook,
+  pages,
+  activePageId,
+  onSelectPage,
+  onOpenNotebookPage,
   onClose,
 }: FullscreenSplitPaneProps) {
   const hasMission = Boolean(usingChallenge && activeSession)
@@ -56,8 +68,51 @@ export function FullscreenSplitPane({
   )
 
   const [tab, setTab] = useState<SplitTab>(() =>
-    hasMission ? 'mission' : hasCours ? 'cours' : 'pdf',
+    hasMission ? 'mission' : 'pages',
   )
+
+  // Active notebook thumbnails for 1-tap vertical navigation
+  const [pageThumbs, setPageThumbs] = useState<Record<string, string>>({})
+  const thumbCacheRef = useRef<Map<string, { stamp: number; url: string }>>(
+    new Map(),
+  )
+
+  useEffect(() => {
+    if (tab !== 'pages') return
+    let cancelled = false
+    const renderActivePages = async () => {
+      for (const pg of pages) {
+        if (cancelled) return
+        const cached = thumbCacheRef.current.get(pg.id)
+        if (cached && cached.stamp === pg.updatedAt) {
+          setPageThumbs((prev) =>
+            prev[pg.id] === cached.url ? prev : { ...prev, [pg.id]: cached.url },
+          )
+          continue
+        }
+        try {
+          const rendered = await renderAtelierPageToDataUrl(pg, {
+            maxDimension: 420,
+            targetScale: 0.5,
+            format: 'jpeg',
+            jpegQuality: 0.78,
+          })
+          if (cancelled) return
+          thumbCacheRef.current.set(pg.id, {
+            stamp: pg.updatedAt,
+            url: rendered.dataUrl,
+          })
+          setPageThumbs((prev) => ({ ...prev, [pg.id]: rendered.dataUrl }))
+        } catch {
+          // ignore thumbnail error
+        }
+      }
+    }
+    void renderActivePages()
+    return () => {
+      cancelled = true
+    }
+  }, [tab, pages])
 
   // Professor questions expandable hints/ideas (0 token)
   const [pqOpenHint, setPqOpenHint] = useState<Record<string, boolean>>({})
@@ -167,7 +222,11 @@ export function FullscreenSplitPane({
           format: 'jpeg',
           jpegQuality: 0.85,
         })
-        renderedList.push({ pageNum: i + 1, src: res.dataUrl })
+        renderedList.push({
+          pageNum: i + 1,
+          src: res.dataUrl,
+          pageId: pages[i].id,
+        })
         setRefPages([...renderedList])
       }
     } catch {
@@ -202,13 +261,25 @@ export function FullscreenSplitPane({
           </button>
         </div>
 
-        {/* Onglets Mission / Cours / PDF Réf */}
+        {/* Onglets Pages / Mission / Cours / PDF Réf */}
         <div className="flex items-center gap-1 border-b border-white/10 bg-[#0B0F17]/70 p-1.5">
+          <button
+            type="button"
+            onClick={() => setTab('pages')}
+            className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+              tab === 'pages'
+                ? 'bg-emerald-500/20 text-emerald-200'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span>Pages ({pages.length})</span>
+          </button>
           {hasMission && (
             <button
               type="button"
               onClick={() => setTab('mission')}
-              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+              className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
                 tab === 'mission'
                   ? 'bg-sky-500/20 text-sky-200'
                   : 'text-slate-400 hover:text-slate-200'
@@ -222,7 +293,7 @@ export function FullscreenSplitPane({
             <button
               type="button"
               onClick={() => setTab('cours')}
-              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+              className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
                 tab === 'cours'
                   ? 'bg-emerald-500/20 text-emerald-200'
                   : 'text-slate-400 hover:text-slate-200'
@@ -235,7 +306,7 @@ export function FullscreenSplitPane({
           <button
             type="button"
             onClick={() => setTab('pdf')}
-            className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+            className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
               tab === 'pdf'
                 ? 'bg-amber-400/20 text-amber-200'
                 : 'text-slate-400 hover:text-slate-200'
@@ -248,6 +319,52 @@ export function FullscreenSplitPane({
 
         {/* Contenu scrollable sur toute la hauteur verticale */}
         <div className="flex-1 overflow-y-auto overscroll-contain p-3">
+          {tab === 'pages' && (
+            <div className="space-y-3 pb-4">
+              <p className="text-center text-[10px] text-slate-400">
+                {activeNotebook?.title ?? 'Cahier actif'} · Touchez une page pour y
+                aller directement
+              </p>
+              {pages.map((pg, idx) => {
+                const isActive = pg.id === activePageId
+                const thumb = pageThumbs[pg.id]
+                return (
+                  <button
+                    key={pg.id}
+                    type="button"
+                    onClick={() => onSelectPage(pg.id)}
+                    className={`group relative block w-full overflow-hidden rounded-xl border bg-[#0B0F17] text-left transition-all ${
+                      isActive
+                        ? 'border-emerald-400 ring-2 ring-emerald-400/35'
+                        : 'border-white/15 hover:border-emerald-400/50'
+                    }`}
+                  >
+                    <div className="aspect-[4/3] w-full overflow-hidden bg-[#0B0F17]">
+                      {thumb ? (
+                        <img
+                          src={thumb}
+                          alt={pg.title}
+                          className="h-full w-full object-contain"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-slate-500">
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        </div>
+                      )}
+                    </div>
+                    <span className="absolute top-2 left-2 rounded-md bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-sm">
+                      Page {idx + 1}
+                    </span>
+                    {isActive && (
+                      <span className="absolute top-2 right-2 rounded-md bg-emerald-500 px-1.5 py-0.5 text-[10px] font-semibold text-slate-950">
+                        Active
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          )}
           {tab === 'mission' && hasMission && activeSession && (
             <div className="space-y-4">
               {missionContent}
@@ -450,28 +567,50 @@ export function FullscreenSplitPane({
                   </p>
 
                   <div className="space-y-3 overflow-x-auto pb-4">
-                    {refPages.map((pg, idx) => (
-                      <button
-                        key={pg.pageNum}
-                        type="button"
-                        onClick={() => setLightboxIndex(idx)}
-                        style={{ width: `${paneZoom}%` }}
-                        className="group relative block overflow-hidden rounded-xl border border-white/15 bg-white text-left transition-all hover:border-emerald-400/60"
-                      >
-                        <img
-                          src={pg.src}
-                          alt={`${refTitle ?? 'Document'} page ${pg.pageNum}`}
-                          className="block h-auto w-full object-contain"
-                        />
-                        <span className="absolute top-2 left-2 rounded-md bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-sm">
-                          p.{pg.pageNum}
-                        </span>
-                        <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-black/70 px-2 py-1 text-[10px] font-medium text-emerald-300 opacity-90 backdrop-blur-sm group-hover:bg-emerald-500 group-hover:text-slate-950">
-                          <Maximize2 className="h-3 w-3" />
-                          Agrandir
-                        </span>
-                      </button>
-                    ))}
+                    {refPages.map((pg, idx) => {
+                      const canJumpToAtelierPage = Boolean(
+                        refNotebookId && pg.pageId && onOpenNotebookPage,
+                      )
+                      return (
+                        <div
+                          key={pg.pageNum}
+                          style={{ width: `${paneZoom}%` }}
+                          className="group relative overflow-hidden rounded-xl border border-white/15 bg-white transition-all hover:border-emerald-400/60"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (canJumpToAtelierPage && pg.pageId && onOpenNotebookPage) {
+                                onOpenNotebookPage(refNotebookId, pg.pageId)
+                              } else {
+                                setLightboxIndex(idx)
+                              }
+                            }}
+                            className="block w-full text-left"
+                          >
+                            <img
+                              src={pg.src}
+                              alt={`${refTitle ?? 'Document'} page ${pg.pageNum}`}
+                              className="block h-auto w-full object-contain"
+                            />
+                          </button>
+                          <span className="pointer-events-none absolute top-2 left-2 rounded-md bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-sm">
+                            p.{pg.pageNum}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setLightboxIndex(idx)
+                            }}
+                            className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-black/75 px-2 py-1 text-[10px] font-medium text-emerald-300 backdrop-blur-sm hover:bg-emerald-500 hover:text-slate-950"
+                          >
+                            <Maximize2 className="h-3 w-3" />
+                            Agrandir
+                          </button>
+                        </div>
+                      )
+                    })}
                   </div>
                 </div>
               )}

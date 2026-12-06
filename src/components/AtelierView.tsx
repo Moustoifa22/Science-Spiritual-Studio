@@ -18,6 +18,7 @@ import {
   Copy,
   DraftingCompass,
   Eraser,
+  Eye,
   EyeOff,
   FileDown,
   FilePlus2,
@@ -47,6 +48,7 @@ import {
   Redo2,
   Ruler,
   Scissors,
+  Send,
   Settings,
   Shapes,
   Shield,
@@ -99,6 +101,7 @@ import {
 } from '../services/atelierDb'
 import {
   analyzeDemonstration,
+  callGemini,
   evaluateActiveRecallSheet,
   getApiKey,
   type VisionActionMode,
@@ -144,6 +147,14 @@ interface AnalysisFeedback {
   modelUsed?: string
   source: 'tableau' | 'photo' | 'lasso'
   actionMode: VisionActionMode
+}
+
+interface AtelierChatMessage {
+  id: string
+  role: 'user' | 'model'
+  text: string
+  withSheet?: boolean
+  timestamp: string
 }
 
 const PEN_SIZE_PRESETS = [1, 2, 3, 4, 6, 8, 10] as const
@@ -344,6 +355,13 @@ export function AtelierView({
   const [analysisError, setAnalysisError] = useState<string | null>(null)
   const [feedbacks, setFeedbacks] = useState<AnalysisFeedback[]>([])
   const [copiedFeedbackId, setCopiedFeedbackId] = useState<string | null>(null)
+
+  // Mentor text chat state (for silent train/library use + keyboard voice dictation)
+  const [mentorChatMessages, setMentorChatMessages] = useState<AtelierChatMessage[]>([])
+  const [mentorChatInput, setMentorChatInput] = useState('')
+  const [attachSheetToChat, setAttachSheetToChat] = useState(true)
+  const [isSendingMentorChat, setIsSendingMentorChat] = useState(false)
+  const mentorChatEndRef = useRef<HTMLDivElement | null>(null)
 
   const hasApiKey = Boolean(getApiKey())
   const usingChallenge = Boolean(activeSession) && !isFreeMode
@@ -702,6 +720,21 @@ export function AtelierView({
     const target = pages.find((pg) => pg.id === pageId)
     if (!target || target.id === activePageId) return
     await flushPendingSave()
+    setActivePageId(target.id)
+    syncPageAppearance(target)
+  }
+
+  const handleOpenNotebookPage = async (notebookId: string, pageId: string) => {
+    await flushPendingSave()
+    if (notebookId === activeNotebookId) {
+      await handleSelectPageById(pageId)
+      return
+    }
+    const nextPages = await listPages(notebookId)
+    if (nextPages.length === 0) return
+    const target = nextPages.find((pg) => pg.id === pageId) ?? nextPages[0]
+    setActiveNotebookId(notebookId)
+    setPages(nextPages)
     setActivePageId(target.id)
     syncPageAppearance(target)
   }
@@ -1270,6 +1303,97 @@ export function AtelierView({
     }
   }
 
+  const handleSendMentorChat = async () => {
+    const text = mentorChatInput.trim()
+    if (!text || isSendingMentorChat) return
+
+    setAnalysisError(null)
+    const nowTime = new Date().toLocaleTimeString('fr-FR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+    const includeSheet = attachSheetToChat
+    const userMsg: AtelierChatMessage = {
+      id: `chat-u-${Date.now()}`,
+      role: 'user',
+      text,
+      withSheet: includeSheet,
+      timestamp: nowTime,
+    }
+    const nextHistory = [...mentorChatMessages, userMsg]
+    setMentorChatMessages(nextHistory)
+    setMentorChatInput('')
+    setIsSendingMentorChat(true)
+
+    window.setTimeout(() => {
+      mentorChatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    }, 40)
+
+    try {
+      let imageBase64: string | undefined
+      if (includeSheet) {
+        const exported = whiteboardRef.current?.exportPngBase64()
+        if (exported) {
+          imageBase64 = exported
+        }
+      }
+
+      const contextLines: string[] = []
+      if (usingChallenge && activeSession) {
+        contextLines.push(`Concept actif : ${activeSession.title}`)
+        if (activeSession.sourceDigest) {
+          contextLines.push(`Digest du cours : ${activeSession.sourceDigest.slice(0, 600)}`)
+        }
+        contextLines.push(`Défi : ${activeSession.challenge.statementMarkdown.slice(0, 500)}`)
+      }
+      if (feedbacks[0]) {
+        contextLines.push(
+          `Dernière analyse Vision de la feuille :\n${feedbacks[0].markdown.slice(0, 900)}`,
+        )
+      }
+      if (mentorChatMessages.length > 0) {
+        const recent = mentorChatMessages
+          .slice(-6)
+          .map((m) => `${m.role === 'user' ? 'Élève' : 'Mentor'} : ${m.text}`)
+          .join('\n')
+        contextLines.push(`Échanges récents :\n${recent}`)
+      }
+      contextLines.push(`Message actuel de l'élève : ${text}`)
+
+      const res = await callGemini({
+        prompt: contextLines.join('\n\n'),
+        systemInstruction: `Tu es le Mentor pédagogique de Tafakkur Lab dans l'Atelier stylet.
+Réponds en français clair, concis et bienveillant (avec LaTeX propre $...$ / $$...$$ si besoin).
+Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tracé et réponds précisément à la question de l'élève.`,
+        imageBase64,
+        mimeType: imageBase64 ? 'image/png' : undefined,
+        maxOutputTokens: 1200,
+        timeoutMs: 35000,
+      })
+
+      if (!res.ok || !res.text) {
+        setAnalysisError(res.error || 'Le Mentor n’a pas pu répondre.')
+        return
+      }
+
+      const modelMsg: AtelierChatMessage = {
+        id: `chat-m-${Date.now()}`,
+        role: 'model',
+        text: res.text,
+        timestamp: new Date().toLocaleTimeString('fr-FR', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+      }
+      setMentorChatMessages((prev) => [...prev, modelMsg])
+      window.setTimeout(() => {
+        mentorChatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+      }, 60)
+    } finally {
+      setIsSendingMentorChat(false)
+    }
+  }
+
   const persistAtelierJourneyUpdate = useCallback(
     (updater: (prev: CognitiveJourney) => CognitiveJourney) => {
       if (!activeSession || !onUpdateSession) return
@@ -1495,10 +1619,13 @@ export function AtelierView({
         </div>
 
         <div className="flex items-center gap-2">
-          {feedbacks.length > 0 && (
+          {(feedbacks.length > 0 || mentorChatMessages.length > 0) && (
             <button
               type="button"
-              onClick={() => setFeedbacks([])}
+              onClick={() => {
+                setFeedbacks([])
+                setMentorChatMessages([])
+              }}
               className="text-xs text-slate-400 transition-colors hover:text-slate-200"
             >
               Effacer
@@ -1683,15 +1810,20 @@ export function AtelierView({
           </div>
         )}
 
-        {feedbacks.length === 0 && !isAnalyzing && !displayedRecallFeedback && !isEvaluatingRecall ? (
+        {feedbacks.length === 0 &&
+        mentorChatMessages.length === 0 &&
+        !isAnalyzing &&
+        !displayedRecallFeedback &&
+        !isEvaluatingRecall ? (
           <div className="rounded-xl border border-dashed border-white/10 bg-[#0B0F17]/50 p-5 text-center">
             <p className="text-sm font-medium text-slate-200">
               Prêt pour votre première tentative
             </p>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
               Écrivez sur la toile, entourez une étape au{' '}
-              <strong className="text-amber-300">Lasso IA</strong> ou cliquez sur{' '}
-              <strong className="text-emerald-300">Analyser ma démo</strong>.
+              <strong className="text-amber-300">Lasso IA</strong>, cliquez sur{' '}
+              <strong className="text-emerald-300">Analyser</strong> ou posez
+              directement une question écrite ci-dessous.
             </p>
           </div>
         ) : (
@@ -1750,6 +1882,101 @@ export function AtelierView({
             </article>
           ))
         )}
+
+        {/* Fil de discussion écrite avec le Mentor */}
+        {mentorChatMessages.length > 0 && (
+          <div className="space-y-2.5 border-t border-white/10 pt-3">
+            {mentorChatMessages.map((msg) => (
+              <div
+                key={msg.id}
+                className={`rounded-xl border p-3 text-xs ${
+                  msg.role === 'user'
+                    ? 'ml-4 border-emerald-400/25 bg-emerald-500/10 text-slate-100'
+                    : 'mr-2 border-white/10 bg-[#0B0F17]/85 text-slate-200'
+                }`}
+              >
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span
+                    className={`text-[10px] font-semibold uppercase ${
+                      msg.role === 'user' ? 'text-emerald-300' : 'text-amber-300'
+                    }`}
+                  >
+                    {msg.role === 'user' ? 'Vous' : 'Mentor'}
+                  </span>
+                  <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+                    {msg.withSheet && (
+                      <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-medium text-sky-300">
+                        + Feuille
+                      </span>
+                    )}
+                    <span>{msg.timestamp}</span>
+                  </div>
+                </div>
+                <MathMarkdown content={msg.text} className="text-xs" />
+              </div>
+            ))}
+            {isSendingMentorChat && (
+              <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17]/80 p-3 text-xs text-slate-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                <span>Le Mentor réfléchit…</span>
+              </div>
+            )}
+          </div>
+        )}
+        <div ref={mentorChatEndRef} />
+      </div>
+
+      {/* Zone de discussion écrite (compatible micro/dictée du clavier tablette) */}
+      <div className="mt-3 space-y-2 border-t border-white/10 pt-3">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setAttachSheetToChat((prev) => !prev)}
+            aria-pressed={attachSheetToChat}
+            title="Joindre automatiquement une capture de votre feuille au message"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+              attachSheetToChat
+                ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+                : 'border-white/10 bg-[#0B0F17] text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Eye className="h-3 w-3" />
+            <span>{attachSheetToChat ? 'Feuille jointe ✓' : 'Texte seul (0 Vision)'}</span>
+          </button>
+          <span className="text-[10px] text-slate-500">
+            Entrée pour envoyer
+          </span>
+        </div>
+
+        <div className="flex items-end gap-2">
+          <textarea
+            rows={2}
+            value={mentorChatInput}
+            onChange={(e) => setMentorChatInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                void handleSendMentorChat()
+              }
+            }}
+            disabled={isSendingMentorChat}
+            placeholder="Pose une question ou demande au Mentor de vérifier ta feuille…"
+            className="min-w-0 flex-1 resize-none rounded-xl border border-white/10 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/60 focus:outline-none disabled:opacity-60"
+          />
+          <button
+            type="button"
+            disabled={isSendingMentorChat || !mentorChatInput.trim()}
+            onClick={() => void handleSendMentorChat()}
+            aria-label="Envoyer au Mentor"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500 text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {isSendingMentorChat ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Send className="h-4 w-4" />
+            )}
+          </button>
+        </div>
       </div>
     </>
   )
@@ -2311,6 +2538,13 @@ export function AtelierView({
             usingChallenge={usingChallenge}
             missionContent={renderMissionBody()}
             notebooks={notebooks}
+            activeNotebook={activeNotebook}
+            pages={pages}
+            activePageId={activePageId}
+            onSelectPage={(id) => void handleSelectPageById(id)}
+            onOpenNotebookPage={(nbId, pgId) =>
+              void handleOpenNotebookPage(nbId, pgId)
+            }
             onClose={() => setIsFullscreenMissionOpen(false)}
           />
         )}
