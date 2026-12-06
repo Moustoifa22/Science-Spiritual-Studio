@@ -115,6 +115,7 @@ import { ColorSlotsControl, loadSavedPalette, persistPalette, StrokeSizeControl 
 import { FullscreenSplitPane } from './FullscreenSplitPane'
 import { MathMarkdown } from './MathMarkdown'
 import { PageThumbnailsModal } from './PageThumbnailsModal'
+import { PythonLabDrawer } from './PythonLabDrawer'
 import {
   PAPER_THEMES,
   WhiteboardCanvas,
@@ -254,6 +255,7 @@ export function AtelierView({
   // Popovers & fullscreen UI
   const [isFloatingToolbarCollapsed, setIsFloatingToolbarCollapsed] = useState(false)
   const [isMentorDrawerOpen, setIsMentorDrawerOpen] = useState(false)
+  const [isPythonLabOpen, setIsPythonLabOpen] = useState(false)
   const [isShapeMenuOpen, setIsShapeMenuOpen] = useState(false)
   const [isEraserMenuOpen, setIsEraserMenuOpen] = useState(false)
   const [isPaperMenuOpen, setIsPaperMenuOpen] = useState(false)
@@ -2697,6 +2699,24 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
                   </span>
                 </button>
 
+                {/* Labo Python (Pyodide) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPythonLabOpen((prev) => !prev)
+                    setIsMentorDrawerOpen(false)
+                  }}
+                  title="Ouvrir le Labo Python (Pyodide : schémas & exos 0 token)"
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                    isPythonLabOpen
+                      ? 'border-amber-400/45 bg-amber-400/20 text-amber-200'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-amber-400/35 hover:text-amber-200'
+                  }`}
+                >
+                  <span aria-hidden="true">🐍</span>
+                  <span className="hidden sm:inline">Labo Python</span>
+                </button>
+
                 {/* Mode Feuille Blanche (quand lié à une fiche) */}
                 {usingChallenge && activeSession && (
                   <button
@@ -2832,6 +2852,21 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
             </aside>
           )}
         </div>
+
+        {isPythonLabOpen && (
+          <PythonLabDrawer
+            contextNote={
+              usingChallenge && activeSession
+                ? `${activeSession.title} — ${activeSession.challenge.title}`
+                : userNote
+            }
+            onInsertImage={(img) => {
+              whiteboardRef.current?.insertImage(img)
+              setTool('lasso')
+            }}
+            onClose={() => setIsPythonLabOpen(false)}
+          />
+        )}
 
         {isThumbnailsOpen && activeNotebook && (
           <PageThumbnailsModal
@@ -3009,6 +3044,20 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setIsPythonLabOpen((prev) => !prev)}
+              title="Labo Python (Pyodide : schémas & exos 0 token)"
+              className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                isPythonLabOpen
+                  ? 'border-amber-400/45 bg-amber-400/20 text-amber-200'
+                  : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-amber-400/35 hover:text-amber-200'
+              }`}
+            >
+              <span aria-hidden="true">🐍</span>
+              <span>Labo Python</span>
+            </button>
 
             <button
               type="button"
@@ -3576,6 +3625,21 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
           {renderMentorPanelContent()}
         </section>
       </div>
+
+      {isPythonLabOpen && (
+        <PythonLabDrawer
+          contextNote={
+            usingChallenge && activeSession
+              ? `${activeSession.title} — ${activeSession.challenge.title}`
+              : userNote
+          }
+          onInsertImage={(img) => {
+            whiteboardRef.current?.insertImage(img)
+            setTool('lasso')
+          }}
+          onClose={() => setIsPythonLabOpen(false)}
+        />
+      )}
 
       {isThumbnailsOpen && activeNotebook && (
         <PageThumbnailsModal
