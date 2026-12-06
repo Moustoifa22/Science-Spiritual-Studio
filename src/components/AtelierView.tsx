@@ -1,16 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
+  AlignJustify,
   BookMarked,
+  Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Eraser,
+  FolderOpen,
+  FolderPlus,
   Grid2x2,
   Grid3x3,
   ImagePlus,
   Loader2,
   Pen,
+  Pencil,
   PenTool,
+  Plus,
   Redo2,
   RotateCcw,
   Settings,
@@ -19,8 +27,24 @@ import {
   Square,
   Trash2,
   Undo2,
+  X,
 } from 'lucide-react'
 import type { ExplorationSession } from '../engine/sessionTypes'
+import {
+  createNotebook,
+  createPage,
+  deleteNotebook,
+  deletePage,
+  initAtelierDb,
+  listPages,
+  NOTEBOOK_COLORS,
+  renameNotebook,
+  updatePageContent,
+  type AtelierNotebook,
+  type AtelierPage,
+  type PageBackground,
+  type VectorStroke,
+} from '../services/atelierDb'
 import { analyzeDemonstration, getApiKey } from '../services/geminiService'
 import { MathMarkdown } from './MathMarkdown'
 import {
@@ -72,7 +96,8 @@ const BACKGROUNDS: Array<{
 }> = [
   { id: 'dots', label: 'Points', icon: Grid3x3 },
   { id: 'grid', label: 'Grille', icon: Grid2x2 },
-  { id: 'plain', label: 'Uni', icon: Square },
+  { id: 'lined', label: 'Ligné', icon: AlignJustify },
+  { id: 'blank', label: 'Uni', icon: Square },
 ]
 
 export function AtelierView({
@@ -82,9 +107,40 @@ export function AtelierView({
   const whiteboardRef = useRef<WhiteboardCanvasHandle | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
-  const [isContextExpanded, setIsContextExpanded] = useState(true)
+  // Context banner state
+  const [isContextExpanded, setIsContextExpanded] = useState(
+    () => Boolean(activeSession),
+  )
   const [isFreeMode, setIsFreeMode] = useState<boolean>(() => !activeSession)
   const [userNote, setUserNote] = useState('')
+
+  // Dexie Notebooks & Multi-page state
+  const [dbReady, setDbReady] = useState(false)
+  const [notebooks, setNotebooks] = useState<AtelierNotebook[]>([])
+  const [activeNotebookId, setActiveNotebookId] = useState<string>('')
+  const [pages, setPages] = useState<AtelierPage[]>([])
+  const [activePageId, setActivePageId] = useState<string>('')
+  const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved')
+
+  // Collapsible Notebooks drawer state
+  const [isNotebooksOpen, setIsNotebooksOpen] = useState(false)
+  const [newNotebookTitle, setNewNotebookTitle] = useState('')
+  const [newNotebookColor, setNewNotebookColor] = useState<string>(
+    NOTEBOOK_COLORS[0],
+  )
+  const [renamingNotebookId, setRenamingNotebookId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [confirmDeleteNotebookId, setConfirmDeleteNotebookId] = useState<string | null>(
+    null,
+  )
+  const [confirmDeletePage, setConfirmDeletePage] = useState(false)
+
+  // Pending debounced save refs
+  const saveTimerRef = useRef<number | null>(null)
+  const pendingSaveRef = useRef<{
+    pageId: string
+    patch: Partial<Pick<AtelierPage, 'strokes' | 'background'>>
+  } | null>(null)
 
   // Whiteboard tool state
   const [tool, setTool] = useState<WhiteboardTool>('pen')
@@ -109,6 +165,91 @@ export function AtelierView({
   const hasApiKey = Boolean(getApiKey())
   const usingChallenge = Boolean(activeSession) && !isFreeMode
 
+  const activeNotebook =
+    notebooks.find((nb) => nb.id === activeNotebookId) ?? null
+  const activePageIndex = pages.findIndex((pg) => pg.id === activePageId)
+  const activePage = activePageIndex >= 0 ? pages[activePageIndex] : null
+
+  // Flush any pending debounced IndexedDB save immediately
+  const flushPendingSave = useCallback(async () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    const pending = pendingSaveRef.current
+    if (!pending) return
+    pendingSaveRef.current = null
+    await updatePageContent(pending.pageId, pending.patch)
+    setSaveState('saved')
+  }, [])
+
+  // Schedule a 500ms debounced save to IndexedDB
+  const schedulePageSave = useCallback(
+    (
+      pageId: string,
+      patch: Partial<Pick<AtelierPage, 'strokes' | 'background'>>,
+    ) => {
+      if (!pageId) return
+
+      // Update local pages state immediately so switching pages has fresh data
+      setPages((prev) =>
+        prev.map((pg) =>
+          pg.id === pageId ? { ...pg, ...patch, updatedAt: Date.now() } : pg,
+        ),
+      )
+
+      const existingPending = pendingSaveRef.current
+      if (existingPending && existingPending.pageId === pageId) {
+        pendingSaveRef.current = {
+          pageId,
+          patch: { ...existingPending.patch, ...patch },
+        }
+      } else {
+        // Flush previous page if switching rapidly
+        if (existingPending) {
+          void updatePageContent(existingPending.pageId, existingPending.patch)
+        }
+        pendingSaveRef.current = { pageId, patch }
+      }
+
+      setSaveState('saving')
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+      }
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null
+        const toSave = pendingSaveRef.current
+        if (!toSave) return
+        pendingSaveRef.current = null
+        void updatePageContent(toSave.pageId, toSave.patch).then(() => {
+          setSaveState('saved')
+        })
+      }, 500)
+    },
+    [],
+  )
+
+  // Initialize IndexedDB on mount
+  useEffect(() => {
+    let cancelled = false
+    void initAtelierDb().then(({ notebooks: loadedNbs, activeNotebook: firstNb, pages: loadedPages }) => {
+      if (cancelled) return
+      setNotebooks(loadedNbs)
+      setActiveNotebookId(firstNb.id)
+      setPages(loadedPages)
+      if (loadedPages[0]) {
+        setActivePageId(loadedPages[0].id)
+        setBackground(loadedPages[0].background)
+      }
+      setDbReady(true)
+    })
+
+    return () => {
+      cancelled = true
+      void flushPendingSave()
+    }
+  }, [flushPendingSave])
+
   // Sync mode when a new activeSession arrives from Explorer
   useEffect(() => {
     if (activeSession) {
@@ -117,9 +258,130 @@ export function AtelierView({
     }
   }, [activeSession?.id])
 
+  // Reset delete confirmation when page changes
+  useEffect(() => {
+    setConfirmDeletePage(false)
+  }, [activePageId])
+
+  const handleSelectNotebook = async (notebookId: string) => {
+    if (notebookId === activeNotebookId) {
+      setIsNotebooksOpen(false)
+      return
+    }
+    await flushPendingSave()
+    const nextPages = await listPages(notebookId)
+    let ensuredPages = nextPages
+    if (ensuredPages.length === 0) {
+      const created = await createPage(notebookId, 'dots')
+      ensuredPages = [created]
+    }
+    setActiveNotebookId(notebookId)
+    setPages(ensuredPages)
+    setActivePageId(ensuredPages[0].id)
+    setBackground(ensuredPages[0].background)
+    setImportedImage(null)
+    setIsNotebooksOpen(false)
+  }
+
+  const handleCreateNotebook = async (event: React.FormEvent) => {
+    event.preventDefault()
+    const title = newNotebookTitle.trim()
+    if (!title) return
+    await flushPendingSave()
+    const { notebook, firstPage } = await createNotebook(title, newNotebookColor)
+    setNotebooks((prev) => [...prev, notebook])
+    setActiveNotebookId(notebook.id)
+    setPages([firstPage])
+    setActivePageId(firstPage.id)
+    setBackground(firstPage.background)
+    setNewNotebookTitle('')
+    setIsNotebooksOpen(false)
+  }
+
+  const handleConfirmRename = async (id: string) => {
+    const cleaned = renameDraft.trim()
+    if (!cleaned) {
+      setRenamingNotebookId(null)
+      return
+    }
+    await renameNotebook(id, cleaned)
+    setNotebooks((prev) =>
+      prev.map((nb) => (nb.id === id ? { ...nb, title: cleaned } : nb)),
+    )
+    setRenamingNotebookId(null)
+  }
+
+  const handleDeleteNotebook = async (id: string) => {
+    await flushPendingSave()
+    const remaining = await deleteNotebook(id)
+    setNotebooks(remaining)
+    setConfirmDeleteNotebookId(null)
+    if (activeNotebookId === id || !remaining.some((nb) => nb.id === activeNotebookId)) {
+      const nextNb = remaining[0]
+      const nextPages = await listPages(nextNb.id)
+      setActiveNotebookId(nextNb.id)
+      setPages(nextPages)
+      if (nextPages[0]) {
+        setActivePageId(nextPages[0].id)
+        setBackground(nextPages[0].background)
+      }
+    }
+  }
+
+  const handleSwitchPage = async (targetIndex: number) => {
+    if (targetIndex < 0 || targetIndex >= pages.length) return
+    const target = pages[targetIndex]
+    if (!target || target.id === activePageId) return
+    await flushPendingSave()
+    setActivePageId(target.id)
+    setBackground(target.background)
+    setImportedImage(null)
+  }
+
+  const handleAddPage = async () => {
+    if (!activeNotebookId) return
+    await flushPendingSave()
+    const newPage = await createPage(activeNotebookId, background)
+    setPages((prev) => [...prev, newPage])
+    setActivePageId(newPage.id)
+    setBackground(newPage.background)
+    setImportedImage(null)
+  }
+
+  const handleDeleteActivePage = async () => {
+    if (!activePageId) return
+    await flushPendingSave()
+    const updatedPages = await deletePage(activePageId)
+    setPages(updatedPages)
+    setConfirmDeletePage(false)
+    if (updatedPages.length > 0) {
+      const nextIndex = Math.min(
+        Math.max(0, activePageIndex - 1),
+        updatedPages.length - 1,
+      )
+      setActivePageId(updatedPages[nextIndex].id)
+      setBackground(updatedPages[nextIndex].background)
+    }
+  }
+
   const handleHistoryChange = useCallback((state: WhiteboardHistoryState) => {
     setHistoryState(state)
   }, [])
+
+  const handleStrokesChange = useCallback(
+    (nextStrokes: VectorStroke[]) => {
+      if (!activePageId) return
+      schedulePageSave(activePageId, { strokes: nextStrokes })
+    },
+    [activePageId, schedulePageSave],
+  )
+
+  const handleBackgroundChange = (nextBg: PageBackground) => {
+    setBackground(nextBg)
+    if (activePageId) {
+      schedulePageSave(activePageId, { background: nextBg })
+    }
+  }
 
   const handleSelectColor = (nextColor: string) => {
     setColor(nextColor)
@@ -232,7 +494,7 @@ export function AtelierView({
   }
 
   return (
-    <div className="mx-auto max-w-[1440px] space-y-4">
+    <div className="mx-auto max-w-[1440px] space-y-3.5">
       {/* Bandeau clé API manquante */}
       {!hasApiKey && (
         <div className="flex flex-col justify-between gap-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-3.5 sm:flex-row sm:items-center">
@@ -254,35 +516,297 @@ export function AtelierView({
         </div>
       )}
 
-      {/* Bandeau de contexte repliable */}
+      {/* Barre compacte Cahiers & Multi-pages (IndexedDB / Dexie) */}
       <section className="rounded-2xl border border-white/10 bg-[#131A26]">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+          {/* Sélecteur de cahier (ouvre le tiroir repliable) */}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setIsNotebooksOpen((prev) => !prev)}
+              aria-expanded={isNotebooksOpen}
+              className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors hover:border-emerald-400/35"
+            >
+              <FolderOpen className="h-3.5 w-3.5 text-emerald-400" />
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ backgroundColor: activeNotebook?.color ?? '#34D399' }}
+              />
+              <span className="max-w-[160px] truncate sm:max-w-[220px]">
+                {activeNotebook?.title ?? 'Chargement…'}
+              </span>
+              {isNotebooksOpen ? (
+                <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              )}
+            </button>
+
+            <span className="hidden text-[11px] text-slate-500 sm:inline">
+              {saveState === 'saving' ? 'Sauvegarde…' : 'Enregistré hors-ligne'}
+            </span>
+          </div>
+
+          {/* Navigateur Multi-pages : ← Page X / N → + Page | Suppr */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex items-center rounded-xl border border-white/10 bg-[#0B0F17] p-0.5">
+              <button
+                type="button"
+                title="Page précédente"
+                aria-label="Page précédente"
+                disabled={activePageIndex <= 0}
+                onClick={() => void handleSwitchPage(activePageIndex - 1)}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <span className="px-2.5 font-mono text-xs text-slate-200">
+                Page {activePageIndex >= 0 ? activePageIndex + 1 : 1} /{' '}
+                {Math.max(1, pages.length)}
+              </span>
+              <button
+                type="button"
+                title="Page suivante"
+                aria-label="Page suivante"
+                disabled={activePageIndex < 0 || activePageIndex >= pages.length - 1}
+                onClick={() => void handleSwitchPage(activePageIndex + 1)}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleAddPage()}
+              disabled={!dbReady}
+              className="inline-flex h-8 items-center gap-1 rounded-xl border border-emerald-400/30 bg-emerald-500/15 px-2.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/25 disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Page</span>
+            </button>
+
+            {confirmDeletePage ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteActivePage()}
+                  className="rounded-lg border border-rose-400/40 bg-rose-500/20 px-2 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/30"
+                >
+                  Supprimer
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeletePage(false)}
+                  className="rounded-lg border border-white/10 px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200"
+                >
+                  Non
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                title="Supprimer cette page"
+                aria-label="Supprimer cette page"
+                disabled={!dbReady}
+                onClick={() => setConfirmDeletePage(true)}
+                className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/10 bg-[#0B0F17] text-slate-400 transition-colors hover:border-rose-400/30 hover:bg-rose-500/10 hover:text-rose-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Tiroir repliable de gestion des cahiers */}
+        {isNotebooksOpen && (
+          <div className="space-y-3 border-t border-white/10 bg-[#0E1420]/70 px-3.5 py-3.5">
+            <div className="flex flex-wrap items-center gap-2">
+              {notebooks.map((nb) => {
+                const isActive = nb.id === activeNotebookId
+                const isRenaming = renamingNotebookId === nb.id
+                const isDeleting = confirmDeleteNotebookId === nb.id
+
+                if (isRenaming) {
+                  return (
+                    <form
+                      key={nb.id}
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        void handleConfirmRename(nb.id)
+                      }}
+                      className="flex items-center gap-1 rounded-xl border border-emerald-400/40 bg-[#0B0F17] px-2 py-1"
+                    >
+                      <input
+                        type="text"
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        autoFocus
+                        className="w-32 bg-transparent text-xs text-slate-100 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Valider le nom"
+                        className="rounded p-1 text-emerald-400 hover:bg-white/5"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Annuler"
+                        onClick={() => setRenamingNotebookId(null)}
+                        className="rounded p-1 text-slate-400 hover:bg-white/5"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  )
+                }
+
+                return (
+                  <div
+                    key={nb.id}
+                    className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
+                      isActive
+                        ? 'border-emerald-400/40 bg-emerald-500/12 text-emerald-200'
+                        : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:border-white/20'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectNotebook(nb.id)}
+                      className="flex items-center gap-2 font-medium"
+                    >
+                      <span
+                        className="h-2.5 w-2.5 rounded-full"
+                        style={{ backgroundColor: nb.color }}
+                      />
+                      <span>{nb.title}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      title="Renommer le cahier"
+                      aria-label={`Renommer ${nb.title}`}
+                      onClick={() => {
+                        setRenamingNotebookId(nb.id)
+                        setRenameDraft(nb.title)
+                        setConfirmDeleteNotebookId(null)
+                      }}
+                      className="ml-1 rounded p-1 text-slate-400 hover:bg-white/5 hover:text-slate-100"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+
+                    {isDeleting ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteNotebook(nb.id)}
+                          className="rounded bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-medium text-rose-200 hover:bg-rose-500/35"
+                        >
+                          Oui
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteNotebookId(null)}
+                          className="rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:text-slate-200"
+                        >
+                          Non
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        title="Supprimer le cahier"
+                        aria-label={`Supprimer ${nb.title}`}
+                        onClick={() => setConfirmDeleteNotebookId(nb.id)}
+                        className="rounded p-1 text-slate-500 hover:bg-rose-500/10 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+
+            {/* Création d'un nouveau cahier */}
+            <form
+              onSubmit={(e) => void handleCreateNotebook(e)}
+              className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3"
+            >
+              <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
+                {NOTEBOOK_COLORS.map((swatch) => (
+                  <button
+                    key={swatch}
+                    type="button"
+                    aria-label={`Couleur ${swatch}`}
+                    onClick={() => setNewNotebookColor(swatch)}
+                    className={`flex h-6 w-6 items-center justify-center rounded-lg ${
+                      newNotebookColor === swatch
+                        ? 'bg-white/10 ring-1 ring-emerald-400/70'
+                        : 'hover:bg-white/5'
+                    }`}
+                  >
+                    <span
+                      className="h-3.5 w-3.5 rounded-full"
+                      style={{ backgroundColor: swatch }}
+                    />
+                  </button>
+                ))}
+              </div>
+
+              <input
+                type="text"
+                value={newNotebookTitle}
+                onChange={(e) => setNewNotebookTitle(e.target.value)}
+                placeholder="Nouveau cahier (ex. Thermo, RDM, Élec…)"
+                className="min-w-[200px] flex-1 rounded-xl border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/50 focus:outline-none"
+              />
+
+              <button
+                type="submit"
+                disabled={!newNotebookTitle.trim()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                Créer
+              </button>
+            </form>
+          </div>
+        )}
+      </section>
+
+      {/* Bandeau de contexte repliable (Défi Explorer ou Mode libre) */}
+      <section className="rounded-2xl border border-white/10 bg-[#131A26]">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
           <button
             type="button"
             onClick={() => setIsContextExpanded((prev) => !prev)}
             className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
           >
             <div
-              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
                 usingChallenge
                   ? 'border-amber-400/25 bg-amber-400/10 text-amber-300'
                   : 'border-emerald-400/20 bg-emerald-500/10 text-emerald-400'
               }`}
             >
               {usingChallenge ? (
-                <BookMarked className="h-4 w-4" />
+                <BookMarked className="h-3.5 w-3.5" />
               ) : (
-                <PenTool className="h-4 w-4" />
+                <PenTool className="h-3.5 w-3.5" />
               )}
             </div>
             <div className="min-w-0">
-              <p className="text-[11px] font-medium tracking-wider text-slate-400 uppercase">
-                {usingChallenge ? 'Défi actif — Explorer' : 'Atelier — Mode libre'}
+              <p className="text-[10px] font-medium tracking-wider text-slate-400 uppercase">
+                {usingChallenge ? 'Défi actif — Explorer' : 'Contexte d’analyse Vision'}
               </p>
-              <h1 className="truncate text-sm font-semibold text-slate-100 sm:text-base">
+              <h1 className="truncate text-sm font-semibold text-slate-100">
                 {usingChallenge && activeSession
                   ? activeSession.challenge.title
-                  : 'Tableau blanc scientifique & analyse manuscrite'}
+                  : userNote.trim() || 'Mode libre — cliquez pour préciser un contexte optionnel'}
               </h1>
             </div>
             <span className="ml-1 shrink-0 text-slate-400">
@@ -306,7 +830,7 @@ export function AtelierView({
         </div>
 
         {isContextExpanded && (
-          <div className="border-t border-white/10 px-4 py-3.5">
+          <div className="border-t border-white/10 px-4 py-3">
             {usingChallenge && activeSession ? (
               <div className="space-y-3">
                 <MathMarkdown content={activeSession.challenge.statementMarkdown} />
@@ -471,7 +995,7 @@ export function AtelierView({
               </button>
             </div>
 
-            {/* Fond : Points / Grille / Uni */}
+            {/* Fond : Points / Grille / Ligné / Uni */}
             <div
               className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
               role="group"
@@ -486,7 +1010,7 @@ export function AtelierView({
                     type="button"
                     title={`Fond ${bg.label}`}
                     aria-label={`Fond ${bg.label}`}
-                    onClick={() => setBackground(bg.id)}
+                    onClick={() => handleBackgroundChange(bg.id)}
                     className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
                       isSelected
                         ? 'bg-white/10 text-slate-100'
@@ -500,12 +1024,12 @@ export function AtelierView({
               })}
             </div>
 
-            {/* Toggle Mode Stylet seul (Rejet de paume) */}
+            {/* Toggle Mode Stylet seul (1 doigt = pan, stylet = écriture) */}
             <button
               type="button"
               onClick={() => setPenOnly((prev) => !prev)}
               aria-pressed={penOnly}
-              title="Ignore le doigt et la paume : seul le stylet écrit"
+              title="Stylet seul : le stylet écrit, 1 doigt déplace la feuille"
               className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors ${
                 penOnly
                   ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
@@ -540,19 +1064,29 @@ export function AtelierView({
           </div>
 
           {/* Zone d'ardoise ou aperçu photo */}
-          <div className="relative h-[400px] sm:h-[480px] lg:h-[560px]">
+          <div className="relative h-[420px] sm:h-[500px] lg:h-[560px]">
             {/* On garde le canvas monté (caché si photo) pour ne jamais perdre les traits */}
             <div className={importedImage ? 'hidden' : 'h-full w-full'}>
-              <WhiteboardCanvas
-                ref={whiteboardRef}
-                tool={tool}
-                color={color}
-                size={size}
-                background={background}
-                penOnly={penOnly}
-                onHistoryChange={handleHistoryChange}
-                className="rounded-none"
-              />
+              {activePage ? (
+                <WhiteboardCanvas
+                  ref={whiteboardRef}
+                  pageId={activePage.id}
+                  initialStrokes={activePage.strokes}
+                  tool={tool}
+                  color={color}
+                  size={size}
+                  background={background}
+                  penOnly={penOnly}
+                  onHistoryChange={handleHistoryChange}
+                  onStrokesChange={handleStrokesChange}
+                  className="rounded-none"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center bg-[#0B0F17] text-xs text-slate-500">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-emerald-400" />
+                  Ouverture du cahier…
+                </div>
+              )}
             </div>
 
             {importedImage && (
@@ -584,12 +1118,12 @@ export function AtelierView({
             )}
 
             {/* Indicateur discret en bas du tableau si vide */}
-            {!importedImage && historyState.isEmpty && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center px-4">
-                <span className="rounded-full border border-white/10 bg-[#0B0F17]/85 px-3.5 py-1.5 text-xs text-slate-400 backdrop-blur-sm">
+            {!importedImage && activePage && historyState.isEmpty && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-12 flex justify-center px-4 sm:bottom-4">
+                <span className="rounded-full border border-white/10 bg-[#0B0F17]/85 px-3.5 py-1.5 text-center text-xs text-slate-400 backdrop-blur-sm">
                   {penOnly
-                    ? 'Mode Stylet seul actif — posez votre paume et écrivez au stylet'
-                    : 'Écrivez vos équations ou schémas au stylet ou à la souris'}
+                    ? 'Stylet seul : écrivez au stylet · 1 doigt déplace · 2 doigts zooment'
+                    : 'Écrivez au stylet ou à la souris · 2 doigts ou Ctrl+Molette pour zoomer · Espace+Glisser pour déplacer'}
                 </span>
               </div>
             )}
@@ -600,7 +1134,7 @@ export function AtelierView({
             <p className="text-xs text-slate-400">
               {importedImage
                 ? 'Source active : photo importée'
-                : 'Source active : tableau blanc (PNG haute netteté)'}
+                : 'Source active : page complète (export PNG indépendant du zoom)'}
             </p>
 
             <button

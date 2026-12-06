@@ -1,0 +1,262 @@
+import Dexie, { type Table } from 'dexie'
+
+export interface StrokePoint {
+  x: number
+  y: number
+  pressure: number
+}
+
+export interface VectorStroke {
+  points: StrokePoint[]
+  color: string
+  size: number
+}
+
+export type PageBackground = 'grid' | 'dots' | 'lined' | 'blank'
+
+export interface AtelierNotebook {
+  id: string
+  title: string
+  color: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface AtelierPage {
+  id: string
+  notebookId: string
+  order: number
+  title: string
+  background: PageBackground
+  strokes: VectorStroke[]
+  backgroundImage?: string | null
+  updatedAt: number
+}
+
+export const NOTEBOOK_COLORS = [
+  '#34D399', // Émeraude
+  '#38BDF8', // Cyan
+  '#FBBF24', // Ambre
+  '#A78BFA', // Violet
+  '#FB7185', // Rose
+  '#94A3B8', // Ardoise
+] as const
+
+class TafakkurAtelierDB extends Dexie {
+  notebooks!: Table<AtelierNotebook, string>
+  pages!: Table<AtelierPage, string>
+
+  constructor() {
+    super('TafakkurAtelierDB')
+    this.version(1).stores({
+      notebooks: 'id, updatedAt, createdAt',
+      pages: 'id, notebookId, order, updatedAt, [notebookId+order]',
+    })
+  }
+}
+
+export const atelierDb = new TafakkurAtelierDB()
+
+function createId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+let storagePersistRequested = false
+
+export async function requestPersistentStorage(): Promise<void> {
+  if (storagePersistRequested) return
+  storagePersistRequested = true
+  try {
+    await navigator.storage?.persist?.()
+  } catch {
+    // Silent ignore if browser does not support or denies persistence
+  }
+}
+
+export async function listNotebooks(): Promise<AtelierNotebook[]> {
+  return atelierDb.notebooks.orderBy('createdAt').toArray()
+}
+
+export async function listPages(notebookId: string): Promise<AtelierPage[]> {
+  const pages = await atelierDb.pages
+    .where('notebookId')
+    .equals(notebookId)
+    .toArray()
+  return pages.sort((a, b) => a.order - b.order)
+}
+
+export async function createNotebook(
+  title: string,
+  color: string = NOTEBOOK_COLORS[0],
+): Promise<{ notebook: AtelierNotebook; firstPage: AtelierPage }> {
+  const now = Date.now()
+  const notebook: AtelierNotebook = {
+    id: createId('nb'),
+    title: title.trim() || 'Nouveau cahier',
+    color,
+    createdAt: now,
+    updatedAt: now,
+  }
+  const firstPage: AtelierPage = {
+    id: createId('pg'),
+    notebookId: notebook.id,
+    order: 0,
+    title: 'Page 1',
+    background: 'dots',
+    strokes: [],
+    backgroundImage: null,
+    updatedAt: now,
+  }
+
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    await atelierDb.notebooks.add(notebook)
+    await atelierDb.pages.add(firstPage)
+  })
+
+  return { notebook, firstPage }
+}
+
+export async function renameNotebook(id: string, title: string): Promise<void> {
+  const cleaned = title.trim()
+  if (!cleaned) return
+  await atelierDb.notebooks.update(id, {
+    title: cleaned,
+    updatedAt: Date.now(),
+  })
+}
+
+export async function deleteNotebook(id: string): Promise<AtelierNotebook[]> {
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    await atelierDb.pages.where('notebookId').equals(id).delete()
+    await atelierDb.notebooks.delete(id)
+  })
+
+  const remaining = await listNotebooks()
+  if (remaining.length === 0) {
+    const { notebook } = await createNotebook('Brouillon libre', NOTEBOOK_COLORS[0])
+    return [notebook]
+  }
+  return remaining
+}
+
+export async function createPage(
+  notebookId: string,
+  background: PageBackground = 'dots',
+): Promise<AtelierPage> {
+  const existing = await listPages(notebookId)
+  const nextOrder = existing.length
+  const now = Date.now()
+
+  const page: AtelierPage = {
+    id: createId('pg'),
+    notebookId,
+    order: nextOrder,
+    title: `Page ${nextOrder + 1}`,
+    background,
+    strokes: [],
+    backgroundImage: null,
+    updatedAt: now,
+  }
+
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    await atelierDb.pages.add(page)
+    await atelierDb.notebooks.update(notebookId, { updatedAt: now })
+  })
+
+  return page
+}
+
+export async function updatePageContent(
+  pageId: string,
+  patch: Partial<Pick<AtelierPage, 'strokes' | 'background' | 'title' | 'backgroundImage'>>,
+): Promise<void> {
+  const now = Date.now()
+  const existing = await atelierDb.pages.get(pageId)
+  if (!existing) return
+
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    await atelierDb.pages.update(pageId, {
+      ...patch,
+      updatedAt: now,
+    })
+    await atelierDb.notebooks.update(existing.notebookId, { updatedAt: now })
+  })
+}
+
+export async function deletePage(pageId: string): Promise<AtelierPage[]> {
+  const target = await atelierDb.pages.get(pageId)
+  if (!target) return []
+
+  const notebookId = target.notebookId
+  const now = Date.now()
+
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    await atelierDb.pages.delete(pageId)
+    const remaining = (
+      await atelierDb.pages.where('notebookId').equals(notebookId).toArray()
+    ).sort((a, b) => a.order - b.order)
+
+    if (remaining.length === 0) {
+      await atelierDb.pages.add({
+        id: createId('pg'),
+        notebookId,
+        order: 0,
+        title: 'Page 1',
+        background: target.background,
+        strokes: [],
+        backgroundImage: null,
+        updatedAt: now,
+      })
+    } else {
+      for (let i = 0; i < remaining.length; i += 1) {
+        if (remaining[i].order !== i) {
+          await atelierDb.pages.update(remaining[i].id, {
+            order: i,
+            title: `Page ${i + 1}`,
+          })
+        }
+      }
+    }
+
+    await atelierDb.notebooks.update(notebookId, { updatedAt: now })
+  })
+
+  return listPages(notebookId)
+}
+
+export async function initAtelierDb(): Promise<{
+  notebooks: AtelierNotebook[]
+  activeNotebook: AtelierNotebook
+  pages: AtelierPage[]
+}> {
+  await requestPersistentStorage()
+
+  let notebooks = await listNotebooks()
+  if (notebooks.length === 0) {
+    const { notebook, firstPage } = await createNotebook(
+      'Brouillon libre',
+      NOTEBOOK_COLORS[0],
+    )
+    return {
+      notebooks: [notebook],
+      activeNotebook: notebook,
+      pages: [firstPage],
+    }
+  }
+
+  const activeNotebook = notebooks[0]
+  let pages = await listPages(activeNotebook.id)
+  if (pages.length === 0) {
+    const firstPage = await createPage(activeNotebook.id, 'dots')
+    pages = [firstPage]
+  }
+
+  return {
+    notebooks,
+    activeNotebook,
+    pages,
+  }
+}
