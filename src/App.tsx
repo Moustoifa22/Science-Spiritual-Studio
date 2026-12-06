@@ -116,6 +116,15 @@ function AppShell() {
     setActiveTab('explorer')
   }, [])
 
+  const handleUpdateSession = useCallback(
+    (updated: ExplorationSession) => {
+      setActiveSession(updated)
+      saveSessionToLibrary(updated)
+      refreshLibraryCount()
+    },
+    [refreshLibraryCount],
+  )
+
   const hideChrome = activeTab === 'atelier' && isAtelierFullscreen
   const isLiveActive = liveStatus === 'connected' || liveStatus === 'connecting'
 
@@ -303,6 +312,7 @@ function AppShell() {
           <AtelierView
             activeSession={activeSession}
             targetPage={targetAtelierPage}
+            onUpdateSession={handleUpdateSession}
             onBackToExplore={() => handleSelectTab('explorer')}
             isFullscreen={isAtelierFullscreen}
             onToggleFullscreen={handleToggleFullscreen}

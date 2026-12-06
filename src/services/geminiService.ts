@@ -1,5 +1,6 @@
 import { MENTOR_SYSTEM_PROMPT, SESSION_FORMAT_INSTRUCTION } from '../data/mentorPrompt'
 import type {
+  AtelierRecallFeedback,
   CognitiveJourney,
   DemonstrationChallenge,
   ExplorationSession,
@@ -405,6 +406,7 @@ const SESSION_XML_TAGS = [
   'modeling_step_3',
   'phenomenon',
   'contemplation',
+  'visual_challenge',
   'challenge_title',
   'challenge_statement',
   'challenge_hint',
@@ -520,6 +522,7 @@ export async function generateExplorationSession(params: {
   const contemplationMarkdown =
     extractXmlTag(rawText, 'contemplation') ||
     "Prenez un instant pour contempler la cohérence mathématique et l'équilibre des lois physiques qui gouvernent ce phénomène."
+  const visualChallenge = extractXmlTag(rawText, 'visual_challenge') || undefined
   const challengeTitle = extractXmlTag(rawText, 'challenge_title') || 'Défi de démonstration'
   const challengeStatement = extractXmlTag(rawText, 'challenge_statement')
   const challengeHint =
@@ -581,6 +584,7 @@ export async function generateExplorationSession(params: {
     pretestQuestion,
     pretestHints: pretestHints.length > 0 ? pretestHints : undefined,
     modelingSteps: modelingSteps.length > 0 ? modelingSteps : undefined,
+    visualChallenge,
     cognitiveJourney,
   }
 
@@ -692,4 +696,135 @@ export async function analyzeDemonstration(
     maxOutputTokens: 2048,
     timeoutMs: 45000,
   })
+}
+
+export interface EvaluateActiveRecallParams {
+  imageBase64: string
+  mimeType?: string
+  conceptTitle: string
+  visualChallenge?: string
+  demoChallenge?: string
+  isBlankSheetMode: boolean
+}
+
+export interface EvaluateActiveRecallResult {
+  ok: boolean
+  feedback?: AtelierRecallFeedback
+  modelUsed?: string
+  error?: string
+}
+
+const ACTIVE_RECALL_SYSTEM_PROMPT = `Tu es le Mentor évaluateur de Tafakkur Lab. Tu évalues la feuille manuscrite d'un élève ingénieur (schémas, courbes, équations, unités, axes) dans une logique de Rappel Actif et de Double Codage.
+
+Barème pédagogique réaliste et bienveillant :
+- Récompense la démarche physique, la clarté du schéma (axes nommés, flèches, sens physique) et l'ordre de grandeur, pas uniquement le résultat final.
+- Si la feuille est vide ou illisible, donne un score bas (0 à 15) et explique gentiment quoi commencer à tracer.
+- Un bon schéma + bonne loi fondamentale même avec une petite erreur de calcul mérite entre 70 et 85.
+
+Réponds UNIQUEMENT avec ces 4 balises XML exactes (sans bloc markdown \`\`\` autour) :
+<score>Entier entre 0 et 100</score>
+<validated>
+- Point court 1 correctement restitué ou bien schématisé (avec LaTeX $...$ si utile)
+- Point court 2
+</validated>
+<missing>
+- Point court 1 à consolider (trou de mémoire, erreur de signe, d'unité ou d'axe)
+- Point court 2
+</missing>
+<targeted_hint>Une piste ciblée courte (1 à 2 phrases) pour corriger le point principal sans dévoiler toute la solution.</targeted_hint>`
+
+const RECALL_XML_TAGS = ['score', 'validated', 'missing', 'targeted_hint'] as const
+
+function extractRecallTag(text: string, tagName: string): string {
+  const closedRegex = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)</${tagName}>`, 'i')
+  const closedMatch = text.match(closedRegex)
+  if (closedMatch?.[1]) {
+    return closedMatch[1].trim()
+  }
+  const nextTagsPattern = RECALL_XML_TAGS.join('|')
+  const unclosedRegex = new RegExp(
+    `<${tagName}\\b[^>]*>([\\s\\S]*?)(?=<(?:${nextTagsPattern})\\b|$)`,
+    'i',
+  )
+  return text.match(unclosedRegex)?.[1]?.trim() ?? ''
+}
+
+function parseBulletLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[-*•\d.)\s]+/, '').trim())
+    .filter((line) => line.length > 0)
+}
+
+export async function evaluateActiveRecallSheet(
+  params: EvaluateActiveRecallParams,
+): Promise<EvaluateActiveRecallResult> {
+  if (!params.imageBase64.trim()) {
+    return {
+      ok: false,
+      error: 'Aucune feuille à évaluer.',
+    }
+  }
+
+  const promptParts: string[] = [
+    `Concept évalué : ${params.conceptTitle}`,
+    params.isBlankSheetMode
+      ? 'Mode : FEUILLE BLANCHE (test de rappel actif pur, sans formule affichée).'
+      : 'Mode : Atelier guidé (double codage schéma + démonstration).',
+  ]
+
+  if (params.visualChallenge?.trim()) {
+    promptParts.push(`Défi Schéma (Double codage) : ${params.visualChallenge.trim()}`)
+  }
+  if (params.demoChallenge?.trim()) {
+    promptParts.push(`Défi Démo (Calcul) : ${params.demoChallenge.trim()}`)
+  }
+  promptParts.push(
+    'Examine attentivement la feuille manuscrite jointe et renvoie le verdict structuré dans les 4 balises XML demandées.',
+  )
+
+  const res = await callGemini({
+    prompt: promptParts.join('\n\n'),
+    systemInstruction: ACTIVE_RECALL_SYSTEM_PROMPT,
+    imageBase64: params.imageBase64,
+    mimeType: params.mimeType || 'image/png',
+    maxOutputTokens: 1024,
+    timeoutMs: 45000,
+  })
+
+  if (!res.ok || !res.text) {
+    return {
+      ok: false,
+      error: res.error || 'Impossible d’évaluer la feuille pour le moment.',
+    }
+  }
+
+  const rawText = res.text.trim()
+  const rawScore = extractRecallTag(rawText, 'score')
+  const scoreMatch = rawScore.match(/\d{1,3}/) ?? rawText.match(/(\d{1,3})\s*\/\s*100/)
+  const parsedScore = scoreMatch
+    ? Math.max(0, Math.min(100, Number.parseInt(scoreMatch[1] ?? scoreMatch[0], 10)))
+    : 50
+
+  const validatedPoints = parseBulletLines(extractRecallTag(rawText, 'validated')).slice(0, 4)
+  const missingPoints = parseBulletLines(extractRecallTag(rawText, 'missing')).slice(0, 3)
+  const targetedHint =
+    extractRecallTag(rawText, 'targeted_hint') ||
+    'Reprends les grandeurs clés sur ton schéma, vérifie les unités SI et le sens des flèches avant de relancer une restitution.'
+
+  const feedback: AtelierRecallFeedback = {
+    score: Number.isFinite(parsedScore) ? parsedScore : 50,
+    validatedPoints:
+      validatedPoints.length > 0
+        ? validatedPoints
+        : ['Tentative enregistrée — continue à structurer ton schéma et tes équations.'],
+    missingPoints,
+    targetedHint,
+  }
+
+  return {
+    ok: true,
+    feedback,
+    modelUsed: res.modelUsed,
+  }
 }

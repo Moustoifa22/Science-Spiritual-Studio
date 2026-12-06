@@ -26,6 +26,7 @@ Format exact obligatoire :
 <modeling_step_2>Mise en équation pas à pas (80 à 120 mots) : pose les grandeurs avec unités SI, les lois fondamentales et 1 à 2 équations LaTeX propres montrant comment le mécanisme se formalise.</modeling_step_2>
 <modeling_step_3>Ordres de grandeur & Applications ingénieur (70 à 100 mots) : donne des valeurs numériques typiques réelles et 1 à 2 applications concrètes en ingénierie ou dans la nature.</modeling_step_3>
 <contemplation>Réflexion tafakkur sobre et profonde (80 à 120 mots) mettant en lumière la finesse des constantes, l'équilibre ou l'ordre du phénomène naturel (sans concordisme forcé ni citation fabriquée).</contemplation>
+<visual_challenge>Une tâche graphique précise et réalisable au stylet (1 à 2 phrases max : schéma bloc, diagramme de forces, courbe sur repère (O,x,y), circuit fléché ou cercle de Mohr) complémentaire au défi de calcul pour ancrer le double codage visuel.</visual_challenge>
 <challenge_title>Titre court du défi de démonstration</challenge_title>
 <challenge_statement>Énoncé clair et précis d'un mini-problème de démonstration niveau ingénieur (dérivation, intégration, bilan énergétique/électrique, rendement ou ordre de grandeur) avec données numériques ou symboliques.</challenge_statement>
 <challenge_hint>Un indice méthodologique court en 2 à 3 phrases (sans donner le résultat final).</challenge_hint>

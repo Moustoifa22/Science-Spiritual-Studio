@@ -42,10 +42,25 @@ export interface ModelingStepBlock {
   markdown: string
 }
 
+export interface AtelierRecallFeedback {
+  score: number
+  validatedPoints: string[]
+  missingPoints: string[]
+  targetedHint: string
+}
+
+export interface AtelierRecallState {
+  bestScore: number
+  attempts: number
+  lastFeedback?: AtelierRecallFeedback
+  completedAt?: number
+}
+
 export interface CognitiveJourney {
   currentStep: CognitiveStep
   completedSteps: number[]
   pretest?: PretestState
+  atelierRecall?: AtelierRecallState
   linkedNotebookId?: string
   linkedPageId?: string
   masteryScore?: number
@@ -64,6 +79,7 @@ export interface ExplorationSession {
   pretestQuestion?: string
   pretestHints?: string[]
   modelingSteps?: ModelingStepBlock[]
+  visualChallenge?: string
   cognitiveJourney?: CognitiveJourney
 }
 

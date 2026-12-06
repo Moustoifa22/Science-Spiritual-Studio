@@ -1,4 +1,6 @@
 import type {
+  AtelierRecallFeedback,
+  AtelierRecallState,
   CognitiveJourney,
   CognitiveStep,
   DemonstrationChallenge,
@@ -138,6 +140,11 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
         }))
     : undefined
 
+  const visualChallenge =
+    typeof record.visualChallenge === 'string' && record.visualChallenge.trim()
+      ? record.visualChallenge.trim()
+      : undefined
+
   let cognitiveJourney: CognitiveJourney | undefined
   if (record.cognitiveJourney && typeof record.cognitiveJourney === 'object') {
     const cj = record.cognitiveJourney as Record<string, unknown>
@@ -171,10 +178,55 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
       }
     }
 
+    let atelierRecall: AtelierRecallState | undefined
+    if (cj.atelierRecall && typeof cj.atelierRecall === 'object') {
+      const ar = cj.atelierRecall as Record<string, unknown>
+      const bestScore =
+        typeof ar.bestScore === 'number'
+          ? Math.max(0, Math.min(100, Math.round(ar.bestScore)))
+          : 0
+      const attempts =
+        typeof ar.attempts === 'number' && ar.attempts >= 0
+          ? Math.round(ar.attempts)
+          : 0
+
+      let lastFeedback: AtelierRecallFeedback | undefined
+      if (ar.lastFeedback && typeof ar.lastFeedback === 'object') {
+        const lf = ar.lastFeedback as Record<string, unknown>
+        lastFeedback = {
+          score:
+            typeof lf.score === 'number'
+              ? Math.max(0, Math.min(100, Math.round(lf.score)))
+              : bestScore,
+          validatedPoints: Array.isArray(lf.validatedPoints)
+            ? lf.validatedPoints.filter(
+                (p): p is string => typeof p === 'string' && p.trim().length > 0,
+              )
+            : [],
+          missingPoints: Array.isArray(lf.missingPoints)
+            ? lf.missingPoints.filter(
+                (p): p is string => typeof p === 'string' && p.trim().length > 0,
+              )
+            : [],
+          targetedHint:
+            typeof lf.targetedHint === 'string' ? lf.targetedHint.trim() : '',
+        }
+      }
+
+      atelierRecall = {
+        bestScore,
+        attempts,
+        lastFeedback,
+        completedAt:
+          typeof ar.completedAt === 'number' ? ar.completedAt : undefined,
+      }
+    }
+
     cognitiveJourney = {
       currentStep,
       completedSteps,
       pretest,
+      atelierRecall,
       linkedNotebookId:
         typeof cj.linkedNotebookId === 'string' && cj.linkedNotebookId.trim()
           ? cj.linkedNotebookId.trim()
@@ -221,6 +273,7 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
     pretestHints: pretestHints && pretestHints.length > 0 ? pretestHints : undefined,
     modelingSteps:
       modelingSteps && modelingSteps.length > 0 ? modelingSteps : undefined,
+    visualChallenge,
     cognitiveJourney,
     personalNotes:
       typeof record.personalNotes === 'string' ? record.personalNotes : undefined,

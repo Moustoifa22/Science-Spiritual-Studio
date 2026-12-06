@@ -787,6 +787,19 @@ export function ExploreView({
 
               <MathMarkdown content={activeSession.challenge.statementMarkdown} />
 
+              {/* Défi Visuel (Double Codage) si présent */}
+              {activeSession.visualChallenge && (
+                <div className="mt-4 rounded-xl border border-sky-400/25 bg-sky-500/8 p-4">
+                  <div className="mb-1.5 flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/35 bg-sky-500/15 px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-sky-300 uppercase">
+                      <PenTool className="h-3 w-3" />
+                      Double codage · Schéma à tracer
+                    </span>
+                  </div>
+                  <MathMarkdown content={activeSession.visualChallenge} />
+                </div>
+              )}
+
               {/* Boutons progressifs + pont vers l'Atelier */}
               <div className="mt-5 flex flex-wrap items-center gap-2.5">
                 <button

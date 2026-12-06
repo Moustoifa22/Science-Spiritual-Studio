@@ -6,7 +6,9 @@ import {
   ArrowUpRight,
   Axis3d,
   BookMarked,
+  Brain,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -16,7 +18,9 @@ import {
   Copy,
   DraftingCompass,
   Eraser,
+  EyeOff,
   FileDown,
+  FilePlus2,
   FileUp,
   FolderOpen,
   FolderPlus,
@@ -25,6 +29,7 @@ import {
   Highlighter,
   ImagePlus,
   Lasso,
+  Lightbulb,
   Link2,
   Loader2,
   Maximize2,
@@ -43,13 +48,19 @@ import {
   Shield,
   Sparkles,
   Square,
+  Target,
   Trash2,
   Undo2,
   X,
 } from 'lucide-react'
 import { useLiveMentor } from '../context/LiveMentorContext'
 import { compressImageToDataUrl } from '../engine/geometryTools'
-import type { ExplorationSession } from '../engine/sessionTypes'
+import type {
+  AtelierRecallFeedback,
+  CognitiveJourney,
+  CognitiveStep,
+  ExplorationSession,
+} from '../engine/sessionTypes'
 import { renderAtelierPageToDataUrl } from '../utils/canvasRenderer'
 import {
   appendPdfPagesToNotebook,
@@ -74,6 +85,7 @@ import {
 } from '../services/atelierDb'
 import {
   analyzeDemonstration,
+  evaluateActiveRecallSheet,
   getApiKey,
   type VisionActionMode,
 } from '../services/geminiService'
@@ -102,6 +114,7 @@ import {
 export interface AtelierViewProps {
   activeSession: ExplorationSession | null
   targetPage?: { notebookId: string; pageId: string } | null
+  onUpdateSession?: (session: ExplorationSession) => void
   onBackToExplore?: () => void
   isFullscreen: boolean
   onToggleFullscreen: (next?: boolean) => void
@@ -173,6 +186,7 @@ function extractLatexForCopy(markdown: string): string {
 export function AtelierView({
   activeSession,
   targetPage,
+  onUpdateSession,
   onBackToExplore,
   isFullscreen,
   onToggleFullscreen,
@@ -192,6 +206,19 @@ export function AtelierView({
   )
   const [isFreeMode, setIsFreeMode] = useState<boolean>(() => !activeSession)
   const [userNote, setUserNote] = useState('')
+
+  // Sprint 12 — Double Codage & Mode Feuille Blanche (Rappel Actif)
+  const [missionTab, setMissionTab] = useState<'schema' | 'demo'>(() =>
+    activeSession?.visualChallenge ? 'schema' : 'demo',
+  )
+  const [isBlankSheetMode, setIsBlankSheetMode] = useState(false)
+  const [isFullscreenMissionOpen, setIsFullscreenMissionOpen] = useState(false)
+  const [isEvaluatingRecall, setIsEvaluatingRecall] = useState(false)
+  const [recallError, setRecallError] = useState<string | null>(null)
+  const [latestRecallFeedback, setLatestRecallFeedback] =
+    useState<AtelierRecallFeedback | null>(
+      () => activeSession?.cognitiveJourney?.atelierRecall?.lastFeedback ?? null,
+    )
 
   // Popovers & fullscreen UI
   const [isFloatingToolbarCollapsed, setIsFloatingToolbarCollapsed] = useState(false)
@@ -446,6 +473,15 @@ export function AtelierView({
     if (activeSession) {
       setIsFreeMode(false)
       setIsContextExpanded(true)
+      setMissionTab(activeSession.visualChallenge ? 'schema' : 'demo')
+      setIsBlankSheetMode(false)
+      setRecallError(null)
+      setLatestRecallFeedback(
+        activeSession.cognitiveJourney?.atelierRecall?.lastFeedback ?? null,
+      )
+    } else {
+      setLatestRecallFeedback(null)
+      setIsBlankSheetMode(false)
     }
   }, [activeSession?.id])
 
@@ -1003,6 +1039,213 @@ export function AtelierView({
     }
   }
 
+  const persistAtelierJourneyUpdate = useCallback(
+    (updater: (prev: CognitiveJourney) => CognitiveJourney) => {
+      if (!activeSession || !onUpdateSession) return
+      const base: CognitiveJourney = activeSession.cognitiveJourney ?? {
+        currentStep: 3,
+        completedSteps: [],
+        masteryScore: 0,
+      }
+      const updatedSession: ExplorationSession = {
+        ...activeSession,
+        cognitiveJourney: updater(base),
+      }
+      onUpdateSession(updatedSession)
+    },
+    [activeSession, onUpdateSession],
+  )
+
+  const handleValidateStep3Manually = useCallback(() => {
+    persistAtelierJourneyUpdate((prev) => ({
+      ...prev,
+      currentStep: Math.max(prev.currentStep, 4) as CognitiveStep,
+      completedSteps: Array.from(new Set([...prev.completedSteps, 3])),
+      masteryScore: Math.max(prev.masteryScore ?? 0, 65),
+      atelierRecall: {
+        bestScore: Math.max(prev.atelierRecall?.bestScore ?? 0, 70),
+        attempts: Math.max(prev.atelierRecall?.attempts ?? 0, 1),
+        lastFeedback: prev.atelierRecall?.lastFeedback,
+        completedAt: prev.atelierRecall?.completedAt ?? Date.now(),
+      },
+    }))
+  }, [persistAtelierJourneyUpdate])
+
+  const handleCreateBlankTestPage = async () => {
+    if (!activeNotebookId) return
+    await flushPendingSave()
+    const created = await createPage(activeNotebookId, 'blank', 'white')
+    setPages((prev) => [...prev, created])
+    setActivePageId(created.id)
+    syncPageAppearance(created)
+  }
+
+  const handleEvaluateActiveRecall = async () => {
+    if (!activeSession || isEvaluatingRecall) return
+    setRecallError(null)
+    if (isFullscreen) {
+      setIsMentorDrawerOpen(true)
+    }
+
+    const imageBase64 = whiteboardRef.current?.exportPngBase64()
+    if (!imageBase64) {
+      setRecallError('Impossible de capturer la feuille actuelle.')
+      return
+    }
+
+    setIsEvaluatingRecall(true)
+    try {
+      const res = await evaluateActiveRecallSheet({
+        imageBase64,
+        mimeType: 'image/png',
+        conceptTitle: activeSession.title,
+        visualChallenge: activeSession.visualChallenge,
+        demoChallenge: activeSession.challenge.statementMarkdown,
+        isBlankSheetMode,
+      })
+
+      if (!res.ok || !res.feedback) {
+        setRecallError(
+          res.error || 'L’évaluation du rappel actif a échoué.',
+        )
+        return
+      }
+
+      const fb = res.feedback
+      setLatestRecallFeedback(fb)
+
+      persistAtelierJourneyUpdate((prev) => {
+        const prevRecall = prev.atelierRecall
+        const passed = fb.score >= 70
+        const nextCompleted = passed
+          ? Array.from(new Set([...prev.completedSteps, 3]))
+          : prev.completedSteps
+        const nextStep = passed
+          ? (Math.max(prev.currentStep, 4) as CognitiveStep)
+          : (Math.max(prev.currentStep, 3) as CognitiveStep)
+        const nextMastery = Math.max(
+          prev.masteryScore ?? 0,
+          Math.min(75, Math.round(35 + fb.score * 0.4)),
+        )
+
+        return {
+          ...prev,
+          currentStep: nextStep,
+          completedSteps: nextCompleted,
+          masteryScore: nextMastery,
+          atelierRecall: {
+            bestScore: Math.max(prevRecall?.bestScore ?? 0, fb.score),
+            attempts: (prevRecall?.attempts ?? 0) + 1,
+            lastFeedback: fb,
+            completedAt: passed
+              ? prevRecall?.completedAt ?? Date.now()
+              : prevRecall?.completedAt,
+          },
+        }
+      })
+    } finally {
+      setIsEvaluatingRecall(false)
+    }
+  }
+
+  const step3Completed = Boolean(
+    activeSession?.cognitiveJourney?.completedSteps.includes(3),
+  )
+  const displayedRecallFeedback =
+    latestRecallFeedback ??
+    activeSession?.cognitiveJourney?.atelierRecall?.lastFeedback ??
+    null
+  const recallAttempts =
+    activeSession?.cognitiveJourney?.atelierRecall?.attempts ?? 0
+  const recallBestScore =
+    activeSession?.cognitiveJourney?.atelierRecall?.bestScore ?? 0
+
+  const renderMissionBody = () => {
+    if (!activeSession) return null
+    if (isBlankSheetMode) {
+      return (
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-400/35 bg-violet-500/12 px-3 py-2">
+            <div className="flex items-center gap-2 text-xs text-violet-200">
+              <Brain className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+              <span className="font-semibold">Mode Feuille Blanche actif</span>
+              <span className="hidden text-violet-200/80 sm:inline">
+                — indices &amp; formules masqués pour un rappel actif pur
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleCreateBlankTestPage()}
+              disabled={!dbReady}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/35 bg-[#0B0F17]/80 px-2.5 py-1 text-[11px] font-medium text-violet-200 transition-colors hover:bg-violet-500/20 disabled:opacity-50"
+            >
+              <FilePlus2 className="h-3 w-3" />
+              + Page vierge de test
+            </button>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-300">
+            Objectif minimal : restitue de mémoire le schéma clé et les relations
+            fondamentales de{' '}
+            <strong className="text-slate-100">{activeSession.title}</strong>, puis
+            clique sur{' '}
+            <strong className="text-violet-300">
+              Évaluer ma restitution de mémoire
+            </strong>
+            .
+          </p>
+        </div>
+      )
+    }
+
+    const hasVisual = Boolean(activeSession.visualChallenge)
+    return (
+      <div className="space-y-3">
+        {hasVisual && (
+          <div className="inline-flex rounded-xl border border-white/10 bg-[#0B0F17] p-0.5">
+            <button
+              type="button"
+              onClick={() => setMissionTab('schema')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                missionTab === 'schema'
+                  ? 'bg-sky-500/20 text-sky-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              1. Schéma (Double codage)
+            </button>
+            <button
+              type="button"
+              onClick={() => setMissionTab('demo')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                missionTab === 'demo'
+                  ? 'bg-amber-400/20 text-amber-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              2. Démo (Calcul)
+            </button>
+          </div>
+        )}
+
+        {hasVisual && missionTab === 'schema' ? (
+          <div className="rounded-xl border border-sky-400/20 bg-sky-500/6 p-3.5 text-sm">
+            <MathMarkdown content={activeSession.visualChallenge ?? ''} />
+          </div>
+        ) : (
+          <MathMarkdown content={activeSession.challenge.statementMarkdown} />
+        )}
+
+        <input
+          type="text"
+          value={userNote}
+          onChange={(e) => setUserNote(e.target.value)}
+          placeholder="Note optionnelle pour le Mentor (ex. Je doute sur le signe de l'étape 2…)"
+          className="w-full rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:border-emerald-400/50 focus:outline-none"
+        />
+      </div>
+    )
+  }
+
   const renderMentorPanelContent = () => (
     <>
       <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/10 pb-3">
@@ -1071,7 +1314,145 @@ export function AtelierView({
       )}
 
       <div className="flex-1 space-y-3 overflow-y-auto pr-1">
-        {feedbacks.length === 0 && !isAnalyzing ? (
+        {/* Verdict Rappel Actif (Sprint 12) */}
+        {activeSession && (isEvaluatingRecall || recallError || displayedRecallFeedback) && (
+          <div className="space-y-2.5 rounded-xl border border-violet-400/30 bg-gradient-to-br from-[#16192B] via-[#131A26] to-[#0F1722] p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Brain className="h-4 w-4 text-violet-300" />
+                <span className="text-xs font-semibold text-violet-200">
+                  Verdict Rappel Actif
+                </span>
+              </div>
+              {recallAttempts > 0 && (
+                <span className="rounded-full border border-white/10 bg-[#0B0F17] px-2 py-0.5 text-[10px] text-slate-400">
+                  Essai #{recallAttempts} · Max {recallBestScore}/100
+                </span>
+              )}
+            </div>
+
+            {recallError && (
+              <div className="flex items-start gap-2 rounded-lg border border-rose-400/30 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>{recallError}</span>
+              </div>
+            )}
+
+            {isEvaluatingRecall && (
+              <div className="flex items-center gap-2.5 rounded-lg border border-violet-400/25 bg-violet-500/10 p-3 text-xs text-violet-200">
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-300" />
+                <span>Évaluation de ta restitution et de ton schéma…</span>
+              </div>
+            )}
+
+            {displayedRecallFeedback && !isEvaluatingRecall && (
+              <div className="space-y-3">
+                {/* Jauge Score / 100 */}
+                <div className="space-y-1.5">
+                  <div className="flex items-baseline justify-between">
+                    <span className="text-[11px] font-medium text-slate-400">
+                      Score de maîtrise sur la feuille
+                    </span>
+                    <span
+                      className={`font-mono text-lg font-bold ${
+                        displayedRecallFeedback.score >= 70
+                          ? 'text-emerald-300'
+                          : displayedRecallFeedback.score >= 45
+                            ? 'text-amber-300'
+                            : 'text-rose-300'
+                      }`}
+                    >
+                      {displayedRecallFeedback.score}/100
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        displayedRecallFeedback.score >= 70
+                          ? 'bg-emerald-400'
+                          : displayedRecallFeedback.score >= 45
+                            ? 'bg-amber-400'
+                            : 'bg-rose-400'
+                      }`}
+                      style={{ width: `${displayedRecallFeedback.score}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* Bien ancré */}
+                {displayedRecallFeedback.validatedPoints.length > 0 && (
+                  <div className="rounded-lg border border-emerald-400/25 bg-emerald-500/8 p-2.5">
+                    <p className="mb-1 text-[10px] font-semibold tracking-wide text-emerald-300 uppercase">
+                      Bien ancré
+                    </p>
+                    <ul className="space-y-1 text-xs text-slate-200">
+                      {displayedRecallFeedback.validatedPoints.map((pt, i) => (
+                        <li key={i} className="flex items-start gap-1.5">
+                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                          <MathMarkdown content={pt} className="text-xs" />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* À consolider */}
+                {displayedRecallFeedback.missingPoints.length > 0 && (
+                  <div className="rounded-lg border border-amber-400/25 bg-amber-400/8 p-2.5">
+                    <p className="mb-1 text-[10px] font-semibold tracking-wide text-amber-300 uppercase">
+                      À consolider
+                    </p>
+                    <ul className="space-y-1 text-xs text-slate-200">
+                      {displayedRecallFeedback.missingPoints.map((pt, i) => (
+                        <li key={i} className="flex items-start gap-1.5">
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                          <MathMarkdown content={pt} className="text-xs" />
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Piste ciblée */}
+                {displayedRecallFeedback.targetedHint && (
+                  <div className="rounded-lg border border-sky-400/25 bg-sky-500/8 p-2.5">
+                    <p className="mb-1 flex items-center gap-1 text-[10px] font-semibold tracking-wide text-sky-300 uppercase">
+                      <Lightbulb className="h-3 w-3" />
+                      Piste ciblée
+                    </p>
+                    <MathMarkdown
+                      content={displayedRecallFeedback.targetedHint}
+                      className="text-xs"
+                    />
+                  </div>
+                )}
+
+                {/* Validation Étape 3 -> Étape 4 */}
+                {step3Completed ? (
+                  <button
+                    type="button"
+                    onClick={() => openLiveDock(true)}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
+                  >
+                    <CheckCircle2 className="h-4 w-4" />
+                    Étape 3 validée ✓ — Préparer l&apos;oral (Étape 4)
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleValidateStep3Manually}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Valider l&apos;étape Atelier
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {feedbacks.length === 0 && !isAnalyzing && !displayedRecallFeedback && !isEvaluatingRecall ? (
           <div className="rounded-xl border border-dashed border-white/10 bg-[#0B0F17]/50 p-5 text-center">
             <p className="text-sm font-medium text-slate-200">
               Prêt pour votre première tentative
@@ -1606,20 +1987,89 @@ export function AtelierView({
                   </button>
                 </div>
 
-                {/* Analyser + Tiroir Mentor */}
-                <button
-                  type="button"
-                  disabled={isAnalyzing}
-                  onClick={() => void handleAnalyzeFull()}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
-                >
-                  {isAnalyzing ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3.5 w-3.5" />
-                  )}
-                  <span>Analyser</span>
-                </button>
+                {/* Mission & Mode Feuille Blanche (quand lié à une fiche) */}
+                {usingChallenge && activeSession && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setIsFullscreenMissionOpen((prev) => !prev)}
+                      title="Afficher / Masquer la consigne (Schéma & Démo)"
+                      className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                        isFullscreenMissionOpen
+                          ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                          : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-sky-400/35 hover:text-sky-200'
+                      }`}
+                    >
+                      <Target className="h-3.5 w-3.5 text-sky-300" />
+                      <span className="hidden sm:inline">Mission</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsBlankSheetMode((prev) => !prev)}
+                      aria-pressed={isBlankSheetMode}
+                      title="Mode Feuille Blanche (Test de mémoire sans formules)"
+                      className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                        isBlankSheetMode
+                          ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                          : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-violet-400/35 hover:text-violet-200'
+                      }`}
+                    >
+                      <EyeOff className="h-3.5 w-3.5 text-violet-300" />
+                      <span className="hidden lg:inline">Feuille blanche</span>
+                    </button>
+                  </>
+                )}
+
+                {/* Analyser / Évaluer + Tiroir Mentor */}
+                {usingChallenge && activeSession && isBlankSheetMode ? (
+                  <button
+                    type="button"
+                    disabled={isEvaluatingRecall}
+                    onClick={() => void handleEvaluateActiveRecall()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-violet-500 px-3 text-xs font-semibold text-white transition-colors hover:bg-violet-400 disabled:opacity-60"
+                  >
+                    {isEvaluatingRecall ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Brain className="h-3.5 w-3.5" />
+                    )}
+                    <span>Évaluer</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isAnalyzing}
+                      onClick={() => void handleAnalyzeFull()}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                    >
+                      {isAnalyzing ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      <span>Analyser</span>
+                    </button>
+
+                    {usingChallenge && activeSession && (
+                      <button
+                        type="button"
+                        disabled={isEvaluatingRecall}
+                        onClick={() => void handleEvaluateActiveRecall()}
+                        title="Noter ma feuille (Rappel Actif /100)"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-violet-400/40 bg-violet-500/15 px-2.5 text-xs font-semibold text-violet-200 transition-colors hover:bg-violet-500/25 disabled:opacity-60"
+                      >
+                        {isEvaluatingRecall ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Brain className="h-3.5 w-3.5" />
+                        )}
+                        <span className="hidden sm:inline">Noter</span>
+                      </button>
+                    )}
+                  </>
+                )}
 
                 <button
                   type="button"
@@ -1680,6 +2130,28 @@ export function AtelierView({
               </div>
             )}
           </div>
+
+          {/* Consigne Mission flottante en Plein écran */}
+          {usingChallenge && activeSession && isFullscreenMissionOpen && (
+            <div className="fixed top-20 left-1/2 z-30 w-[min(92vw,560px)] -translate-x-1/2 rounded-2xl border border-white/15 bg-[#0E1420]/95 p-4 shadow-2xl backdrop-blur-md">
+              <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+                <span className="truncate text-xs font-semibold text-slate-100">
+                  {activeSession.title}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Fermer la mission"
+                  onClick={() => setIsFullscreenMissionOpen(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="max-h-[42dvh] overflow-y-auto pr-1">
+                {renderMissionBody()}
+              </div>
+            </div>
+          )}
 
           {/* Tiroir coulissant Retour du Mentor */}
           {isMentorDrawerOpen && (
@@ -2152,29 +2624,42 @@ export function AtelierView({
           </button>
 
           {activeSession && (
-            <button
-              type="button"
-              onClick={() => setIsFreeMode((prev) => !prev)}
-              className="rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-white/20 hover:text-slate-100"
-            >
-              {usingChallenge ? 'Passer en mode libre' : 'Revenir au défi actif'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {usingChallenge && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsBlankSheetMode((prev) => !prev)
+                    setIsContextExpanded(true)
+                  }}
+                  aria-pressed={isBlankSheetMode}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    isBlankSheetMode
+                      ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:border-violet-400/35 hover:text-violet-200'
+                  }`}
+                >
+                  <EyeOff className="h-3.5 w-3.5 text-violet-300" />
+                  {isBlankSheetMode
+                    ? 'Quitter Feuille Blanche'
+                    : 'Mode Feuille Blanche (Test de mémoire)'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsFreeMode((prev) => !prev)}
+                className="rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-white/20 hover:text-slate-100"
+              >
+                {usingChallenge ? 'Passer en mode libre' : 'Revenir au défi actif'}
+              </button>
+            </div>
           )}
         </div>
 
         {isContextExpanded && (
           <div className="border-t border-white/10 px-4 py-3">
             {usingChallenge && activeSession ? (
-              <div className="space-y-3">
-                <MathMarkdown content={activeSession.challenge.statementMarkdown} />
-                <input
-                  type="text"
-                  value={userNote}
-                  onChange={(e) => setUserNote(e.target.value)}
-                  placeholder="Note optionnelle pour le Mentor (ex. Je doute sur le signe de l'étape 2…)"
-                  className="w-full rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:border-emerald-400/50 focus:outline-none"
-                />
-              </div>
+              renderMissionBody()
             ) : (
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                 <label
@@ -2281,24 +2766,55 @@ export function AtelierView({
               Source active : page complète (photos + annotations incluses) ou sélection au Lasso IA
             </p>
 
-            <button
-              type="button"
-              disabled={isAnalyzing}
-              onClick={() => void handleAnalyzeFull()}
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-emerald-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {isAnalyzing ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Analyse en cours…
-                </>
-              ) : (
-                <>
-                  <Sparkles className="h-4 w-4" />
-                  Analyser ma démo
-                </>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {usingChallenge && activeSession && (
+                <button
+                  type="button"
+                  disabled={isEvaluatingRecall}
+                  onClick={() => void handleEvaluateActiveRecall()}
+                  className={`inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-colors active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60 ${
+                    isBlankSheetMode
+                      ? 'bg-violet-500 text-white hover:bg-violet-400'
+                      : 'border border-violet-400/40 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25'
+                  }`}
+                >
+                  {isEvaluatingRecall ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Évaluation en cours…
+                    </>
+                  ) : (
+                    <>
+                      <Brain className="h-4 w-4" />
+                      {isBlankSheetMode
+                        ? 'Évaluer ma restitution de mémoire'
+                        : 'Évaluer (Rappel Actif /100)'}
+                    </>
+                  )}
+                </button>
               )}
-            </button>
+
+              {(!usingChallenge || !isBlankSheetMode) && (
+                <button
+                  type="button"
+                  disabled={isAnalyzing}
+                  onClick={() => void handleAnalyzeFull()}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-emerald-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {isAnalyzing ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Analyse en cours…
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-4 w-4" />
+                      Analyser ma démo
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
         </section>
 
