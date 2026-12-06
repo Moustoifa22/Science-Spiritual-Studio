@@ -301,6 +301,7 @@ export function AtelierView({
   const {
     status: liveStatus,
     openDock: openLiveDock,
+    openFeynmanChallenge,
     registerCanvasSnapshotProvider,
     notifyCanvasUpdated,
   } = useLiveMentor()
@@ -1431,7 +1432,7 @@ export function AtelierView({
                 {step3Completed ? (
                   <button
                     type="button"
-                    onClick={() => openLiveDock(true)}
+                    onClick={() => openFeynmanChallenge(activeSession)}
                     className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
                   >
                     <CheckCircle2 className="h-4 w-4" />

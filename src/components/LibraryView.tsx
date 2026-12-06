@@ -11,6 +11,7 @@ import {
   EyeOff,
   FileText,
   FlaskConical,
+  GraduationCap,
   MessageSquare,
   PenTool,
   Save,
@@ -20,6 +21,7 @@ import {
   Upload,
   Wrench,
 } from 'lucide-react'
+import { useLiveMentor } from '../context/LiveMentorContext'
 import { getDomainMeta, SCIENCE_DOMAINS } from '../data/scienceTopics'
 import type { SavedLibraryItem, ScienceDomainId } from '../engine/sessionTypes'
 import {
@@ -76,6 +78,7 @@ export function LibraryView({
   onGoToExplore,
   onLibraryChanged,
 }: LibraryViewProps) {
+  const { openFeynmanChallenge } = useLiveMentor()
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const [items, setItems] = useState<SavedLibraryItem[]>(() => getLibraryItems())
@@ -237,6 +240,15 @@ export function LibraryView({
             </h1>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => openFeynmanChallenge(selectedItem)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-400/20"
+              >
+                <GraduationCap className="h-3.5 w-3.5" />
+                Défi Feynman (Oral)
+              </button>
+
               <button
                 type="button"
                 onClick={() => onOpenInExplore(selectedItem)}
@@ -406,6 +418,15 @@ export function LibraryView({
                   Échanges enregistrés avec le Mentor ({selectedItem.messages.length})
                 </h2>
               </div>
+              <button
+                type="button"
+                onClick={() => openFeynmanChallenge(selectedItem)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-400/20"
+              >
+                <GraduationCap className="h-3.5 w-3.5" />
+                Défi Feynman (Oral)
+              </button>
+
               <button
                 type="button"
                 onClick={() => onOpenInExplore(selectedItem)}

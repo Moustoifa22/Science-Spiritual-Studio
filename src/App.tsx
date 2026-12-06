@@ -371,6 +371,9 @@ function AppShell() {
       {/* Dock flottant Mentor Live (persistant sur tous les onglets + Plein Écran) */}
       <LiveMentorDock
         onLibraryChanged={refreshLibraryCount}
+        onSessionUpdated={(updated) => {
+          setActiveSession((prev) => (prev?.id === updated.id ? updated : prev))
+        }}
         onGoToSettings={() => handleSelectTab('parametres')}
       />
     </div>

@@ -4,6 +4,7 @@ import type {
   CognitiveJourney,
   DemonstrationChallenge,
   ExplorationSession,
+  FeynmanOralVerdict,
   ModelingStepBlock,
   ScienceDomainId,
   SessionMessage,
@@ -825,6 +826,128 @@ export async function evaluateActiveRecallSheet(
   return {
     ok: true,
     feedback,
+    modelUsed: res.modelUsed,
+  }
+}
+
+export interface EvaluateFeynmanOralResult {
+  ok: boolean
+  verdict?: FeynmanOralVerdict
+  modelUsed?: string
+  error?: string
+}
+
+const FEYNMAN_ORAL_SYSTEM_PROMPT = `Tu es l'évaluateur pédagogique du Défi Feynman (Effet Protégé) de Tafakkur Lab.
+Un étudiant ingénieur vient d'expliquer à l'oral un concept scientifique à un « élève curieux ».
+Évalue UNIQUEMENT la clarté pédagogique, la justesse physique et l'absence de jargon opaque dans les prises de parole de l'utilisateur.
+
+Barème réaliste et bienveillant :
+- Explication très courte ou vide : score 10 à 30.
+- Bonne intuition physique + au moins une analogie ou explication simple sans jargon non expliqué : score >= 70.
+- Explication fluide, rigoureuse et limpide : score 85 à 100.
+
+Réponds UNIQUEMENT avec ces 4 balises XML exactes (sans bloc markdown \`\`\` autour) :
+<score>Entier entre 0 et 100</score>
+<strengths>
+- Point fort court 1 (bonne analogie, intuition claire, explication fluide)
+- Point fort court 2
+</strengths>
+<gaps>
+- Zone floue ou jargon non vulgarisé 1
+- Zone floue ou raccourci logique 2
+</gaps>
+<takeaway>Un conseil court et actionnable (1 à 2 phrases) pour rendre l'explication encore plus limpide.</takeaway>`
+
+const FEYNMAN_XML_TAGS = ['score', 'strengths', 'gaps', 'takeaway'] as const
+
+function extractFeynmanTag(text: string, tagName: string): string {
+  const closedRegex = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)</${tagName}>`, 'i')
+  const closedMatch = text.match(closedRegex)
+  if (closedMatch?.[1]) {
+    return closedMatch[1].trim()
+  }
+  const nextTagsPattern = FEYNMAN_XML_TAGS.join('|')
+  const unclosedRegex = new RegExp(
+    `<${tagName}\\b[^>]*>([\\s\\S]*?)(?=<(?:${nextTagsPattern})\\b|$)`,
+    'i',
+  )
+  return text.match(unclosedRegex)?.[1]?.trim() ?? ''
+}
+
+export async function evaluateFeynmanOralTranscript(
+  session: ExplorationSession,
+  transcript: Array<{ role: 'user' | 'model'; text: string }>,
+): Promise<EvaluateFeynmanOralResult> {
+  const userUtterances = transcript
+    .filter((entry) => entry.role === 'user' && entry.text.trim().length > 0)
+    .map((entry) => entry.text.trim())
+
+  if (userUtterances.length === 0 || userUtterances.join(' ').length < 15) {
+    return {
+      ok: false,
+      error:
+        'Ta prise de parole est trop courte pour être évaluée. Explique le concept à voix haute pendant quelques phrases puis relance l’évaluation.',
+    }
+  }
+
+  const dialogue = transcript
+    .filter((entry) => entry.text.trim().length > 0)
+    .map(
+      (entry) =>
+        `${entry.role === 'user' ? 'ÉLÈVE (à évaluer)' : 'ÉTUDIANT CURIEUX (IA)'} : ${entry.text.trim()}`,
+    )
+    .join('\n')
+
+  const prompt = [
+    `Concept cible : ${session.title}`,
+    `Repère scientifique : ${session.phenomenonMarkdown.slice(0, 750)}`,
+    `Transcription de l'échange oral :\n${dialogue}`,
+    `Évalue l'explication orale de l'ÉLÈVE et renvoie le verdict dans les 4 balises XML demandées.`,
+  ].join('\n\n')
+
+  const res = await callGemini({
+    prompt,
+    systemInstruction: FEYNMAN_ORAL_SYSTEM_PROMPT,
+    maxOutputTokens: 900,
+    timeoutMs: 35000,
+  })
+
+  if (!res.ok || !res.text) {
+    return {
+      ok: false,
+      error: res.error || 'Impossible d’évaluer ton explication orale pour le moment.',
+    }
+  }
+
+  const rawText = res.text.trim()
+  const rawScore = extractFeynmanTag(rawText, 'score')
+  const scoreMatch = rawScore.match(/\d{1,3}/) ?? rawText.match(/(\d{1,3})\s*\/\s*100/)
+  const parsedScore = scoreMatch
+    ? Math.max(0, Math.min(100, Number.parseInt(scoreMatch[1] ?? scoreMatch[0], 10)))
+    : 60
+
+  const clarityStrengths = parseBulletLines(extractFeynmanTag(rawText, 'strengths')).slice(
+    0,
+    3,
+  )
+  const jargonOrGaps = parseBulletLines(extractFeynmanTag(rawText, 'gaps')).slice(0, 3)
+  const keyTakeaway =
+    extractFeynmanTag(rawText, 'takeaway') ||
+    'Appuie-toi sur une analogie concrète du quotidien avant d’introduire les grandeurs techniques.'
+
+  const verdict: FeynmanOralVerdict = {
+    score: Number.isFinite(parsedScore) ? parsedScore : 60,
+    clarityStrengths:
+      clarityStrengths.length > 0
+        ? clarityStrengths
+        : ['Bonne initiative de reformulation orale avec tes propres mots.'],
+    jargonOrGaps,
+    keyTakeaway,
+  }
+
+  return {
+    ok: true,
+    verdict,
     modelUsed: res.modelUsed,
   }
 }

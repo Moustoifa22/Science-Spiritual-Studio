@@ -5,6 +5,8 @@ import type {
   CognitiveStep,
   DemonstrationChallenge,
   ExplorationSession,
+  FeynmanOralState,
+  FeynmanOralVerdict,
   ModelingStepBlock,
   PretestState,
   SavedLibraryItem,
@@ -222,11 +224,56 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
       }
     }
 
+    let feynmanOral: FeynmanOralState | undefined
+    if (cj.feynmanOral && typeof cj.feynmanOral === 'object') {
+      const fo = cj.feynmanOral as Record<string, unknown>
+      const bestScore =
+        typeof fo.bestScore === 'number'
+          ? Math.max(0, Math.min(100, Math.round(fo.bestScore)))
+          : 0
+      const attempts =
+        typeof fo.attempts === 'number' && fo.attempts >= 0
+          ? Math.round(fo.attempts)
+          : 0
+
+      let lastVerdict: FeynmanOralVerdict | undefined
+      if (fo.lastVerdict && typeof fo.lastVerdict === 'object') {
+        const lv = fo.lastVerdict as Record<string, unknown>
+        lastVerdict = {
+          score:
+            typeof lv.score === 'number'
+              ? Math.max(0, Math.min(100, Math.round(lv.score)))
+              : bestScore,
+          clarityStrengths: Array.isArray(lv.clarityStrengths)
+            ? lv.clarityStrengths.filter(
+                (p): p is string => typeof p === 'string' && p.trim().length > 0,
+              )
+            : [],
+          jargonOrGaps: Array.isArray(lv.jargonOrGaps)
+            ? lv.jargonOrGaps.filter(
+                (p): p is string => typeof p === 'string' && p.trim().length > 0,
+              )
+            : [],
+          keyTakeaway:
+            typeof lv.keyTakeaway === 'string' ? lv.keyTakeaway.trim() : '',
+        }
+      }
+
+      feynmanOral = {
+        bestScore,
+        attempts,
+        lastVerdict,
+        completedAt:
+          typeof fo.completedAt === 'number' ? fo.completedAt : undefined,
+      }
+    }
+
     cognitiveJourney = {
       currentStep,
       completedSteps,
       pretest,
       atelierRecall,
+      feynmanOral,
       linkedNotebookId:
         typeof cj.linkedNotebookId === 'string' && cj.linkedNotebookId.trim()
           ? cj.linkedNotebookId.trim()

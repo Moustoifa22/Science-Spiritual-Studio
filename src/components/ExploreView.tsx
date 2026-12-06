@@ -13,6 +13,7 @@ import {
   Eye,
   EyeOff,
   FlaskConical,
+  GraduationCap,
   Lightbulb,
   Loader2,
   Lock,
@@ -25,6 +26,7 @@ import {
   Unlock,
   Wrench,
 } from 'lucide-react'
+import { useLiveMentor } from '../context/LiveMentorContext'
 import { MENTOR_SYSTEM_PROMPT } from '../data/mentorPrompt'
 import {
   getDomainMeta,
@@ -101,6 +103,7 @@ export function ExploreView({
   onOpenInAtelier,
   onLibraryChanged,
 }: ExploreViewProps) {
+  const { openFeynmanChallenge } = useLiveMentor()
   const [customPrompt, setCustomPrompt] = useState('')
   const [selectedDomain, setSelectedDomain] = useState<ScienceDomainId | 'all'>('all')
   const [isGenerating, setIsGenerating] = useState(false)
@@ -483,32 +486,43 @@ export function ExploreView({
               {activeSession.title}
             </h1>
 
-            <button
-              type="button"
-              onClick={handleSaveToLibrary}
-              className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
-                isSaved && activeSession.messages.length === savedMessageCount
-                  ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
-                  : 'border-emerald-400/30 bg-[#131A26] text-emerald-300 hover:border-emerald-400/50 hover:bg-emerald-500/10'
-              }`}
-            >
-              {isSaved && activeSession.messages.length === savedMessageCount ? (
-                <>
-                  <BookmarkCheck className="h-4 w-4" />
-                  Enregistré ✓
-                </>
-              ) : isSaved ? (
-                <>
-                  <BookmarkPlus className="h-4 w-4" />
-                  Mettre à jour la fiche
-                </>
-              ) : (
-                <>
-                  <BookmarkPlus className="h-4 w-4" />
-                  Enregistrer dans la Bibliothèque
-                </>
-              )}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => openFeynmanChallenge(activeSession)}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-400/20"
+              >
+                <GraduationCap className="h-4 w-4" />
+                Défi Feynman (Oral)
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSaveToLibrary}
+                className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+                  isSaved && activeSession.messages.length === savedMessageCount
+                    ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
+                    : 'border-emerald-400/30 bg-[#131A26] text-emerald-300 hover:border-emerald-400/50 hover:bg-emerald-500/10'
+                }`}
+              >
+                {isSaved && activeSession.messages.length === savedMessageCount ? (
+                  <>
+                    <BookmarkCheck className="h-4 w-4" />
+                    Enregistré ✓
+                  </>
+                ) : isSaved ? (
+                  <>
+                    <BookmarkPlus className="h-4 w-4" />
+                    Mettre à jour la fiche
+                  </>
+                ) : (
+                  <>
+                    <BookmarkPlus className="h-4 w-4" />
+                    Enregistrer dans la Bibliothèque
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {/* Barre de progression cognitive 5 étapes */}

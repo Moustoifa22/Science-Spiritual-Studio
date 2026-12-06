@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
+import type { ExplorationSession } from '../engine/sessionTypes'
 import {
   GeminiLiveClient,
   getEchoGuardEnabled,
@@ -14,7 +15,7 @@ import {
 } from '../services/geminiLiveService'
 
 export type LiveStatus = 'idle' | 'connecting' | 'connected' | 'error'
-export type LiveVoiceMode = 'mentor' | 'discussion' | 'english'
+export type LiveVoiceMode = 'mentor' | 'discussion' | 'english' | 'feynman'
 
 export interface LiveTranscriptItem {
   role: 'user' | 'model'
@@ -24,7 +25,7 @@ export interface LiveTranscriptItem {
 
 export type CanvasSnapshotProvider = () => Promise<string | null> | string | null
 
-const VOICE_MODE_PROMPTS: Record<LiveVoiceMode, string> = {
+const VOICE_MODE_PROMPTS: Record<Exclude<LiveVoiceMode, 'feynman'>, string> = {
   mentor: `Tu es le Mentor vocal de Tafakkur Lab (sciences de l'ingénieur, physique, maths, énergétique, RDM et contemplation).
 Règles strictes pour l'oral :
 - Parle en français naturel, chaleureux et concis (2 à 4 phrases courtes par tour maximum).
@@ -46,6 +47,30 @@ Rules for spoken conversation:
 - Ask engaging follow-up questions about science, engineering, daily life, or topics the user brings up.`,
 }
 
+function buildLiveSystemPrompt(
+  targetMode: LiveVoiceMode,
+  concept: ExplorationSession | null,
+): string {
+  if (targetMode !== 'feynman') {
+    return VOICE_MODE_PROMPTS[targetMode]
+  }
+
+  const conceptTitle = concept?.title ?? 'le concept scientifique choisi par l’utilisateur'
+  const conceptSummary = concept?.phenomenonMarkdown
+    ? concept.phenomenonMarkdown.replace(/\s+/g, ' ').slice(0, 650)
+    : ''
+
+  return `Tu participes à un Défi Feynman (Effet Protégé) dans Tafakkur Lab : les rôles sont inversés !
+Tu joues un étudiant curieux, attentif et bienveillant qui découvre le sujet : "${conceptTitle}".
+${conceptSummary ? `\nRepère interne (NE JAMAIS le réciter ni donner le cours, il sert uniquement à repérer les zones floues) : ${conceptSummary}\n` : ''}
+Règles strictes pour l'oral :
+- NE DONNE JAMAIS LE COURS et n'explique pas le phénomène à la place de l'utilisateur.
+- Parle en français très naturel et court : 1 à 3 phrases courtes maximum par tour.
+- N'énonce jamais de Markdown ni de LaTeX brut.
+- Au tout début, demande-lui simplement : « Explique-moi ${conceptTitle} avec tes propres mots, comme si je n'avais jamais vu l'équation. »
+- Dès qu'il utilise du jargon technique sans l'expliquer ou qu'il saute une étape logique, relance avec une question naïve et ciblée (« Attends, pourquoi ça fait ça physiquement ? », « Tu aurais une analogie du quotidien ? », « Et qu'est-ce qui se passerait si on doublait ce paramètre ? »).`
+}
+
 export interface LiveMentorContextValue {
   status: LiveStatus
   isDockOpen: boolean
@@ -54,6 +79,7 @@ export interface LiveMentorContextValue {
   isAiSpeaking: boolean
   micLevel: number
   mode: LiveVoiceMode
+  activeConcept: ExplorationSession | null
   echoGuardEnabled: boolean
   shareCanvasAuto: boolean
   hasCanvasProvider: boolean
@@ -61,12 +87,14 @@ export interface LiveMentorContextValue {
   transcript: LiveTranscriptItem[]
   errorMessage: string | null
   openDock: (expanded?: boolean) => void
+  openFeynmanChallenge: (session: ExplorationSession) => void
+  setActiveConcept: (session: ExplorationSession | null) => void
   closeDock: () => void
   setIsExpanded: (expanded: boolean) => void
   setMode: (mode: LiveVoiceMode) => void
   setEchoGuardEnabled: (enabled: boolean) => void
   setShareCanvasAuto: (enabled: boolean) => void
-  connect: (overrideMode?: LiveVoiceMode) => Promise<void>
+  connect: (overrideMode?: LiveVoiceMode, overrideConcept?: ExplorationSession | null) => Promise<void>
   disconnect: () => Promise<void>
   interruptAi: () => void
   toggleMute: () => void
@@ -91,6 +119,9 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
   const [isAiSpeaking, setIsAiSpeaking] = useState(false)
   const [micLevel, setMicLevel] = useState(0)
   const [mode, setModeState] = useState<LiveVoiceMode>('mentor')
+  const [activeConcept, setActiveConceptState] = useState<ExplorationSession | null>(
+    null,
+  )
   const [echoGuardEnabled, setEchoGuardState] = useState<boolean>(() =>
     getEchoGuardEnabled(),
   )
@@ -102,6 +133,7 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
 
   const statusRef = useRef<LiveStatus>(status)
   const shareCanvasAutoRef = useRef<boolean>(shareCanvasAuto)
+  const activeConceptRef = useRef<ExplorationSession | null>(activeConcept)
 
   useEffect(() => {
     statusRef.current = status
@@ -110,6 +142,10 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     shareCanvasAutoRef.current = shareCanvasAuto
   }, [shareCanvasAuto])
+
+  useEffect(() => {
+    activeConceptRef.current = activeConcept
+  }, [activeConcept])
 
   // Cleanup on unmount
   useEffect(() => {
@@ -176,8 +212,13 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const connect = useCallback(
-    async (overrideMode?: LiveVoiceMode) => {
+    async (
+      overrideMode?: LiveVoiceMode,
+      overrideConcept?: ExplorationSession | null,
+    ) => {
       const targetMode = overrideMode ?? mode
+      const targetConcept =
+        overrideConcept !== undefined ? overrideConcept : activeConceptRef.current
       if (clientRef.current) {
         await disconnect()
       }
@@ -192,11 +233,19 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
       client.setEchoGuardEnabled(echoGuardEnabled)
       clientRef.current = client
 
+      const systemPrompt = buildLiveSystemPrompt(targetMode, targetConcept)
+
       try {
-        await client.connect(VOICE_MODE_PROMPTS[targetMode], {
+        await client.connect(systemPrompt, {
           onConnected: () => {
             setStatus('connected')
             setErrorMessage(null)
+            if (targetMode === 'feynman') {
+              const topic = targetConcept?.title ?? 'ce concept'
+              client.sendTextHint(
+                `Démarre le défi Feynman en me posant ta première question courte sur "${topic}".`,
+              )
+            }
           },
           onDisconnected: () => {
             setStatus((prev) => (prev === 'error' ? 'error' : 'idle'))
@@ -228,6 +277,25 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
       }
     },
     [appendTranscriptChunk, disconnect, echoGuardEnabled, mode],
+  )
+
+  const setActiveConcept = useCallback((session: ExplorationSession | null) => {
+    activeConceptRef.current = session
+    setActiveConceptState(session)
+  }, [])
+
+  const openFeynmanChallenge = useCallback(
+    (session: ExplorationSession) => {
+      activeConceptRef.current = session
+      setActiveConceptState(session)
+      setModeState('feynman')
+      setIsDockOpen(true)
+      setIsExpanded(true)
+      if (statusRef.current === 'connected') {
+        void connect('feynman', session)
+      }
+    },
+    [connect],
   )
 
   const setEchoGuardEnabled = useCallback((enabled: boolean) => {
@@ -321,6 +389,7 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
         isAiSpeaking,
         micLevel,
         mode,
+        activeConcept,
         echoGuardEnabled,
         shareCanvasAuto,
         hasCanvasProvider,
@@ -328,6 +397,8 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
         transcript,
         errorMessage,
         openDock,
+        openFeynmanChallenge,
+        setActiveConcept,
         closeDock,
         setIsExpanded,
         setMode,

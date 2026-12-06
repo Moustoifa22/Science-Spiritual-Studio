@@ -56,11 +56,26 @@ export interface AtelierRecallState {
   completedAt?: number
 }
 
+export interface FeynmanOralVerdict {
+  score: number
+  clarityStrengths: string[]
+  jargonOrGaps: string[]
+  keyTakeaway: string
+}
+
+export interface FeynmanOralState {
+  bestScore: number
+  attempts: number
+  lastVerdict?: FeynmanOralVerdict
+  completedAt?: number
+}
+
 export interface CognitiveJourney {
   currentStep: CognitiveStep
   completedSteps: number[]
   pretest?: PretestState
   atelierRecall?: AtelierRecallState
+  feynmanOral?: FeynmanOralState
   linkedNotebookId?: string
   linkedPageId?: string
   masteryScore?: number

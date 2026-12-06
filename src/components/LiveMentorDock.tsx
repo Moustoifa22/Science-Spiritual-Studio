@@ -3,11 +3,15 @@ import {
   AlertCircle,
   BookmarkCheck,
   BookmarkPlus,
+  Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Eye,
+  GraduationCap,
   Hand,
   Headphones,
+  Lightbulb,
   Loader2,
   Mic,
   MicOff,
@@ -23,12 +27,20 @@ import {
   useLiveMentor,
   type LiveVoiceMode,
 } from '../context/LiveMentorContext'
-import type { ExplorationSession } from '../engine/sessionTypes'
+import type {
+  CognitiveJourney,
+  CognitiveStep,
+  ExplorationSession,
+  FeynmanOralVerdict,
+  SavedLibraryItem,
+} from '../engine/sessionTypes'
 import { getLiveModel } from '../services/geminiLiveService'
-import { saveSessionToLibrary } from '../services/libraryService'
+import { evaluateFeynmanOralTranscript } from '../services/geminiService'
+import { getLibraryItems, saveSessionToLibrary } from '../services/libraryService'
 
 export interface LiveMentorDockProps {
   onLibraryChanged?: () => void
+  onSessionUpdated?: (session: ExplorationSession) => void
   onGoToSettings?: () => void
 }
 
@@ -40,6 +52,7 @@ const MODE_META: Array<{
   { id: 'mentor', label: 'Mentor Sciences', short: 'Mentor' },
   { id: 'discussion', label: 'Discussion libre', short: 'Discussion' },
   { id: 'english', label: 'English Coach', short: 'English' },
+  { id: 'feynman', label: 'Défi Feynman (Oral)', short: 'Feynman' },
 ]
 
 function AudioWaveBars({
@@ -83,6 +96,7 @@ function AudioWaveBars({
 
 export function LiveMentorDock({
   onLibraryChanged,
+  onSessionUpdated,
   onGoToSettings,
 }: LiveMentorDockProps) {
   const {
@@ -93,6 +107,7 @@ export function LiveMentorDock({
     isAiSpeaking,
     micLevel,
     mode,
+    activeConcept,
     echoGuardEnabled,
     shareCanvasAuto,
     hasCanvasProvider,
@@ -102,6 +117,7 @@ export function LiveMentorDock({
     closeDock,
     setIsExpanded,
     setMode,
+    setActiveConcept,
     setEchoGuardEnabled,
     setShareCanvasAuto,
     connect,
@@ -114,7 +130,28 @@ export function LiveMentorDock({
 
   const [snapshotFlash, setSnapshotFlash] = useState(false)
   const [savedNotice, setSavedNotice] = useState(false)
+  const [libraryItems, setLibraryItems] = useState<SavedLibraryItem[]>([])
+  const [isEvaluatingFeynman, setIsEvaluatingFeynman] = useState(false)
+  const [feynmanError, setFeynmanError] = useState<string | null>(null)
+  const [feynmanVerdict, setFeynmanVerdict] = useState<FeynmanOralVerdict | null>(
+    null,
+  )
   const scrollEndRef = useRef<HTMLDivElement | null>(null)
+
+  // Refresh saved library list when opening Feynman mode
+  useEffect(() => {
+    if (mode === 'feynman' && isDockOpen) {
+      setLibraryItems(getLibraryItems())
+    }
+  }, [mode, isDockOpen])
+
+  // Sync displayed Feynman verdict when switching concept
+  useEffect(() => {
+    setFeynmanError(null)
+    setFeynmanVerdict(
+      activeConcept?.cognitiveJourney?.feynmanOral?.lastVerdict ?? null,
+    )
+  }, [activeConcept?.id])
 
   useEffect(() => {
     if (isExpanded) {
@@ -135,6 +172,102 @@ export function LiveMentorDock({
 
   const isConnected = status === 'connected'
   const isConnecting = status === 'connecting'
+  const hasUserSpeech = transcript.some(
+    (entry) => entry.role === 'user' && entry.text.trim().length > 0,
+  )
+  const step4Completed = Boolean(
+    activeConcept?.cognitiveJourney?.completedSteps.includes(4),
+  )
+
+  const persistFeynmanUpdate = (
+    concept: ExplorationSession,
+    updater: (prev: CognitiveJourney) => CognitiveJourney,
+  ) => {
+    const base: CognitiveJourney = concept.cognitiveJourney ?? {
+      currentStep: 4,
+      completedSteps: [],
+      masteryScore: 0,
+    }
+    const updated: ExplorationSession = {
+      ...concept,
+      cognitiveJourney: updater(base),
+    }
+    saveSessionToLibrary(updated)
+    setActiveConcept(updated)
+    onSessionUpdated?.(updated)
+    onLibraryChanged?.()
+  }
+
+  const handleEvaluateFeynman = async () => {
+    if (!activeConcept || isEvaluatingFeynman) return
+    setFeynmanError(null)
+
+    if (isConnected || isConnecting) {
+      await disconnect()
+    }
+
+    setIsEvaluatingFeynman(true)
+    try {
+      const res = await evaluateFeynmanOralTranscript(activeConcept, transcript)
+      if (!res.ok || !res.verdict) {
+        setFeynmanError(
+          res.error || 'Impossible d’évaluer ton explication orale.',
+        )
+        return
+      }
+
+      const verdict = res.verdict
+      setFeynmanVerdict(verdict)
+
+      persistFeynmanUpdate(activeConcept, (prev) => {
+        const prevOral = prev.feynmanOral
+        const passed = verdict.score >= 70
+        const nextCompleted = passed
+          ? Array.from(new Set([...prev.completedSteps, 4]))
+          : prev.completedSteps
+        const nextStep = passed
+          ? (Math.max(prev.currentStep, 5) as CognitiveStep)
+          : (Math.max(prev.currentStep, 4) as CognitiveStep)
+        const nextMastery = Math.max(
+          prev.masteryScore ?? 0,
+          Math.min(90, Math.round(55 + verdict.score * 0.35)),
+        )
+
+        return {
+          ...prev,
+          currentStep: nextStep,
+          completedSteps: nextCompleted,
+          masteryScore: nextMastery,
+          feynmanOral: {
+            bestScore: Math.max(prevOral?.bestScore ?? 0, verdict.score),
+            attempts: (prevOral?.attempts ?? 0) + 1,
+            lastVerdict: verdict,
+            completedAt: passed
+              ? prevOral?.completedAt ?? Date.now()
+              : prevOral?.completedAt,
+          },
+        }
+      })
+    } finally {
+      setIsEvaluatingFeynman(false)
+    }
+  }
+
+  const handleValidateStep4Manually = () => {
+    if (!activeConcept) return
+    persistFeynmanUpdate(activeConcept, (prev) => ({
+      ...prev,
+      currentStep: Math.max(prev.currentStep, 5) as CognitiveStep,
+      completedSteps: Array.from(new Set([...prev.completedSteps, 4])),
+      masteryScore: Math.max(prev.masteryScore ?? 0, 80),
+      feynmanOral: {
+        bestScore: Math.max(prev.feynmanOral?.bestScore ?? 0, 70),
+        attempts: Math.max(prev.feynmanOral?.attempts ?? 0, 1),
+        lastVerdict: prev.feynmanOral?.lastVerdict,
+        completedAt: prev.feynmanOral?.completedAt ?? Date.now(),
+      },
+    }))
+  }
 
   const handleLookAtSheet = async () => {
     const ok = await sendCanvasSnapshotNow(true)
@@ -370,18 +503,21 @@ export function LiveMentorDock({
         </div>
       </div>
 
-      {/* Sélecteur des 3 modes vocaux */}
-      <div className="grid grid-cols-3 gap-1 border-b border-white/10 bg-[#0B0F17]/70 p-2">
+      {/* Sélecteur des 4 modes vocaux */}
+      <div className="grid grid-cols-4 gap-1 border-b border-white/10 bg-[#0B0F17]/70 p-2">
         {MODE_META.map((item) => {
           const active = mode === item.id
+          const isFeynman = item.id === 'feynman'
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => setMode(item.id)}
-              className={`rounded-xl px-2 py-1.5 text-[11px] font-medium transition-colors ${
+              className={`rounded-xl px-1.5 py-1.5 text-[11px] font-medium transition-colors ${
                 active
-                  ? 'border border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                  ? isFeynman
+                    ? 'border border-amber-400/40 bg-amber-400/15 text-amber-200'
+                    : 'border border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
                   : 'border border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200'
               }`}
             >
@@ -390,6 +526,88 @@ export function LiveMentorDock({
           )
         })}
       </div>
+
+      {/* Bandeau Défi Feynman (concept lié ou sélecteur Bibliothèque) */}
+      {mode === 'feynman' && (
+        <div className="space-y-2 border-b border-amber-400/20 bg-amber-400/6 px-3 py-2.5">
+          {activeConcept ? (
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+                <GraduationCap className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                <span className="shrink-0 font-semibold text-amber-200">
+                  Défi Feynman :
+                </span>
+                <span className="truncate text-slate-100">
+                  {activeConcept.title}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveConcept(null)}
+                className="shrink-0 text-[10px] text-slate-400 underline hover:text-amber-200"
+              >
+                Changer
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <p className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
+                <GraduationCap className="h-3.5 w-3.5 text-amber-300" />
+                Choisis une fiche à expliquer à l&apos;oral :
+              </p>
+              {libraryItems.length > 0 ? (
+                <select
+                  value=""
+                  onChange={(e) => {
+                    const found = libraryItems.find((i) => i.id === e.target.value)
+                    if (found) setActiveConcept(found)
+                  }}
+                  className="w-full rounded-lg border border-white/15 bg-[#0B0F17] px-2.5 py-1.5 text-[11px] text-slate-100 focus:border-amber-400/60 focus:outline-none"
+                >
+                  <option value="">Sélectionner une fiche de la Bibliothèque…</option>
+                  {libraryItems.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.title}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <p className="text-[11px] text-slate-400">
+                  Enregistre une fiche depuis Explorer pour la lier au Défi Feynman.
+                </p>
+              )}
+            </div>
+          )}
+
+          {activeConcept && (
+            <button
+              type="button"
+              disabled={isEvaluatingFeynman || !hasUserSpeech}
+              onClick={() => void handleEvaluateFeynman()}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-400/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 transition-colors hover:bg-amber-400/25 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {isEvaluatingFeynman ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Évaluation de ton explication…
+                </>
+              ) : (
+                <>
+                  <GraduationCap className="h-3.5 w-3.5" />
+                  Terminer &amp; Évaluer mon explication
+                </>
+              )}
+            </button>
+          )}
+
+          {feynmanError && (
+            <div className="flex items-start gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/10 p-2 text-[11px] text-rose-200">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <span>{feynmanError}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Contrôles d'appel + Partage Atelier intelligent */}
       <div className="space-y-2.5 border-b border-white/10 p-3">
@@ -533,8 +751,100 @@ export function LiveMentorDock({
         )}
       </div>
 
-      {/* Sous-titres / Transcription en direct */}
-      <div className="max-h-52 min-h-[110px] space-y-2 overflow-y-auto bg-[#0B0F17]/50 p-3 text-xs">
+      {/* Sous-titres / Transcription en direct + Carte Verdict Feynman */}
+      <div className="max-h-56 min-h-[110px] space-y-2 overflow-y-auto bg-[#0B0F17]/50 p-3 text-xs">
+        {mode === 'feynman' && feynmanVerdict && (
+          <div className="space-y-2 rounded-xl border border-amber-400/30 bg-[#131A26] p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-200">
+                <GraduationCap className="h-3.5 w-3.5 text-amber-300" />
+                Verdict Feynman
+              </span>
+              <span
+                className={`font-mono text-sm font-bold ${
+                  feynmanVerdict.score >= 70
+                    ? 'text-emerald-300'
+                    : feynmanVerdict.score >= 45
+                      ? 'text-amber-300'
+                      : 'text-rose-300'
+                }`}
+              >
+                {feynmanVerdict.score}/100
+              </span>
+            </div>
+
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className={`h-full rounded-full ${
+                  feynmanVerdict.score >= 70
+                    ? 'bg-emerald-400'
+                    : feynmanVerdict.score >= 45
+                      ? 'bg-amber-400'
+                      : 'bg-rose-400'
+                }`}
+                style={{ width: `${feynmanVerdict.score}%` }}
+              />
+            </div>
+
+            {feynmanVerdict.clarityStrengths.length > 0 && (
+              <div className="rounded-lg border border-emerald-400/20 bg-emerald-500/8 p-2">
+                <p className="mb-1 text-[10px] font-semibold text-emerald-300 uppercase">
+                  Points clairs
+                </p>
+                <ul className="space-y-0.5 text-[11px] text-slate-200">
+                  {feynmanVerdict.clarityStrengths.map((s, i) => (
+                    <li key={i} className="flex items-start gap-1">
+                      <Check className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
+                      <span>{s}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {feynmanVerdict.jargonOrGaps.length > 0 && (
+              <div className="rounded-lg border border-amber-400/20 bg-amber-400/8 p-2">
+                <p className="mb-1 text-[10px] font-semibold text-amber-300 uppercase">
+                  Jargon / zones floues
+                </p>
+                <ul className="space-y-0.5 text-[11px] text-slate-200">
+                  {feynmanVerdict.jargonOrGaps.map((g, i) => (
+                    <li key={i} className="flex items-start gap-1">
+                      <AlertCircle className="mt-0.5 h-3 w-3 shrink-0 text-amber-300" />
+                      <span>{g}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {feynmanVerdict.keyTakeaway && (
+              <p className="flex items-start gap-1.5 rounded-lg border border-sky-400/20 bg-sky-500/8 p-2 text-[11px] text-sky-100">
+                <Lightbulb className="mt-0.5 h-3 w-3 shrink-0 text-sky-300" />
+                <span>{feynmanVerdict.keyTakeaway}</span>
+              </p>
+            )}
+
+            {activeConcept && (
+              step4Completed ? (
+                <div className="flex items-center justify-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/15 py-1.5 text-[11px] font-semibold text-emerald-300">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Étape 4 (Oral) validée ✓
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleValidateStep4Manually}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/10 py-1.5 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Valider l&apos;étape Oral
+                </button>
+              )
+            )}
+          </div>
+        )}
+
         {transcript.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center py-4 text-center text-slate-500">
             <Sparkles className="mb-1.5 h-4 w-4 text-emerald-400/60" />
