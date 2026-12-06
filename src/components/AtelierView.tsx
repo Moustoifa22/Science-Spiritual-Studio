@@ -13,6 +13,7 @@ import {
   Circle,
   ClipboardPaste,
   Copy,
+  DraftingCompass,
   Eraser,
   FolderOpen,
   FolderPlus,
@@ -31,7 +32,7 @@ import {
   PenTool,
   Plus,
   Redo2,
-  RotateCcw,
+  Ruler,
   Settings,
   Shapes,
   Shield,
@@ -41,6 +42,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react'
+import { compressImageToDataUrl } from '../engine/geometryTools'
 import type { ExplorationSession } from '../engine/sessionTypes'
 import {
   createNotebook,
@@ -54,6 +56,7 @@ import {
   updatePageContent,
   type AtelierNotebook,
   type AtelierPage,
+  type CanvasImage,
   type PageBackground,
   type PaperColor,
   type ShapeKind,
@@ -86,13 +89,6 @@ export interface AtelierViewProps {
   isFullscreen: boolean
   onToggleFullscreen: (next?: boolean) => void
   onGoToSettings: () => void
-}
-
-interface ImportedImage {
-  dataUrl: string
-  base64: string
-  mimeType: string
-  fileName: string
 }
 
 interface AnalysisFeedback {
@@ -206,7 +202,9 @@ export function AtelierView({
   const saveTimerRef = useRef<number | null>(null)
   const pendingSaveRef = useRef<{
     pageId: string
-    patch: Partial<Pick<AtelierPage, 'strokes' | 'background' | 'paperColor'>>
+    patch: Partial<
+      Pick<AtelierPage, 'strokes' | 'images' | 'background' | 'paperColor'>
+    >
   } | null>(null)
 
   // Whiteboard tool state (4 customizable slots per tool + separate numeric sizes)
@@ -229,6 +227,8 @@ export function AtelierView({
 
   const [shapeType, setShapeType] = useState<ShapeKind>('line')
   const [penOnly, setPenOnly] = useState(false)
+  const [showRuler, setShowRuler] = useState(false)
+  const [showProtractor, setShowProtractor] = useState(false)
   const [historyState, setHistoryState] = useState<WhiteboardHistoryState>({
     canUndo: false,
     canRedo: false,
@@ -238,9 +238,6 @@ export function AtelierView({
   // Internal Atelier clipboard (works across pages & notebooks!)
   const [clipboardStrokes, setClipboardStrokes] = useState<VectorStroke[]>([])
   const [copyToast, setCopyToast] = useState(false)
-
-  // Photo import state
-  const [importedImage, setImportedImage] = useState<ImportedImage | null>(null)
 
   // Vision analysis state
   const [isAnalyzing, setIsAnalyzing] = useState(false)
@@ -340,7 +337,9 @@ export function AtelierView({
   const schedulePageSave = useCallback(
     (
       pageId: string,
-      patch: Partial<Pick<AtelierPage, 'strokes' | 'background' | 'paperColor'>>,
+      patch: Partial<
+        Pick<AtelierPage, 'strokes' | 'images' | 'background' | 'paperColor'>
+      >,
     ) => {
       if (!pageId) return
 
@@ -436,7 +435,6 @@ export function AtelierView({
     setPages(ensuredPages)
     setActivePageId(ensuredPages[0].id)
     syncPageAppearance(ensuredPages[0])
-    setImportedImage(null)
     setIsNotebooksOpen(false)
   }
 
@@ -492,7 +490,6 @@ export function AtelierView({
     await flushPendingSave()
     setActivePageId(target.id)
     syncPageAppearance(target)
-    setImportedImage(null)
   }
 
   const handleAddPage = async () => {
@@ -502,7 +499,6 @@ export function AtelierView({
     setPages((prev) => [...prev, newPage])
     setActivePageId(newPage.id)
     syncPageAppearance(newPage)
-    setImportedImage(null)
   }
 
   const handleDeleteActivePage = async () => {
@@ -532,6 +528,45 @@ export function AtelierView({
     },
     [activePageId, schedulePageSave],
   )
+
+  const handleImagesChange = useCallback(
+    (nextImages: CanvasImage[]) => {
+      if (!activePageId) return
+      schedulePageSave(activePageId, { images: nextImages })
+    },
+    [activePageId, schedulePageSave],
+  )
+
+  const insertImageBlobOnCanvas = useCallback(async (blob: Blob) => {
+    try {
+      const compressed = await compressImageToDataUrl(blob, 1600)
+      setTool('lasso')
+      whiteboardRef.current?.insertImage(compressed)
+      setAnalysisError(null)
+    } catch {
+      setAnalysisError("Impossible de charger ou compresser l'image sélectionnée.")
+    }
+  }, [])
+
+  // Support Ctrl+V image paste directly onto the active sheet
+  useEffect(() => {
+    const handlePaste = (event: ClipboardEvent) => {
+      const items = event.clipboardData?.items
+      if (!items) return
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          const blob = item.getAsFile()
+          if (blob) {
+            event.preventDefault()
+            void insertImageBlobOnCanvas(blob)
+            return
+          }
+        }
+      }
+    }
+    window.addEventListener('paste', handlePaste)
+    return () => window.removeEventListener('paste', handlePaste)
+  }, [insertImageBlobOnCanvas])
 
   const handleBackgroundChange = (nextBg: PageBackground) => {
     setBackground(nextBg)
@@ -614,26 +649,7 @@ export function AtelierView({
       return
     }
 
-    const reader = new FileReader()
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : ''
-      const commaIndex = dataUrl.indexOf(',')
-      if (!dataUrl || commaIndex === -1) {
-        setAnalysisError("Impossible de lire l'image sélectionnée.")
-        return
-      }
-      setImportedImage({
-        dataUrl,
-        base64: dataUrl.slice(commaIndex + 1),
-        mimeType: file.type || 'image/jpeg',
-        fileName: file.name,
-      })
-      setAnalysisError(null)
-    }
-    reader.onerror = () => {
-      setAnalysisError("Erreur lors du chargement de l'image.")
-    }
-    reader.readAsDataURL(file)
+    void insertImageBlobOnCanvas(file)
   }
 
   const runVisionAnalysis = async (options: {
@@ -701,23 +717,11 @@ export function AtelierView({
   }
 
   const handleAnalyzeFull = async () => {
-    let imageBase64: string | null = null
-    let mimeType = 'image/png'
-    let source: 'tableau' | 'photo' = 'tableau'
-
-    if (importedImage) {
-      imageBase64 = importedImage.base64
-      mimeType = importedImage.mimeType
-      source = 'photo'
-    } else {
-      imageBase64 = whiteboardRef.current?.exportPngBase64() ?? null
-      mimeType = 'image/png'
-      source = 'tableau'
-    }
+    const imageBase64 = whiteboardRef.current?.exportPngBase64() ?? null
 
     if (!imageBase64) {
       setAnalysisError(
-        'Le tableau est vide. Écrivez une équation ou un schéma, ou importez une photo de votre brouillon.',
+        'Le tableau est vide. Écrivez une équation ou un schéma, ou collez une photo sur la feuille.',
       )
       if (isFullscreen) setIsMentorDrawerOpen(true)
       return
@@ -725,11 +729,24 @@ export function AtelierView({
 
     await runVisionAnalysis({
       imageBase64,
-      mimeType,
-      source,
+      mimeType: 'image/png',
+      source: 'tableau',
       actionMode: 'full',
     })
   }
+
+  const handleAnalyzeImageRegion = useCallback(
+    async (imageBase64: string) => {
+      await runVisionAnalysis({
+        imageBase64,
+        mimeType: 'image/png',
+        source: 'photo',
+        actionMode: 'full',
+      })
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isFullscreen, usingChallenge, activeSession, userNote],
+  )
 
   const handleLassoAiAction = useCallback(
     async (action: LassoAiAction, selectedIds: string[]) => {
@@ -1059,7 +1076,7 @@ export function AtelierView({
             type="button"
             title="Annuler"
             aria-label="Annuler"
-            disabled={!historyState.canUndo || Boolean(importedImage)}
+            disabled={!historyState.canUndo}
             onClick={() => whiteboardRef.current?.undo()}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-35"
           >
@@ -1069,7 +1086,7 @@ export function AtelierView({
             type="button"
             title="Rétablir"
             aria-label="Rétablir"
-            disabled={!historyState.canRedo || Boolean(importedImage)}
+            disabled={!historyState.canRedo}
             onClick={() => whiteboardRef.current?.redo()}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-35"
           >
@@ -1080,7 +1097,7 @@ export function AtelierView({
               type="button"
               title="Effacer toute la page"
               aria-label="Effacer tout"
-              disabled={historyState.isEmpty || Boolean(importedImage)}
+              disabled={historyState.isEmpty}
               onClick={() => whiteboardRef.current?.clear()}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-rose-500/15 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-35"
             >
@@ -1089,8 +1106,43 @@ export function AtelierView({
           )}
         </div>
 
+        {/* Instruments de géométrie : Règle & Rapporteur */}
+        <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
+          <button
+            type="button"
+            title="Règle interactive (guidage magnétique & angle en degrés)"
+            aria-label="Règle"
+            aria-pressed={showRuler}
+            onClick={() => setShowRuler((prev) => !prev)}
+            className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
+              showRuler
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+            }`}
+          >
+            <Ruler className="h-3.5 w-3.5" />
+            {!compact && <span className="hidden 2xl:inline">Règle</span>}
+          </button>
+
+          <button
+            type="button"
+            title="Rapporteur interactif (180° / 360° + marquer un angle)"
+            aria-label="Rapporteur"
+            aria-pressed={showProtractor}
+            onClick={() => setShowProtractor((prev) => !prev)}
+            className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
+              showProtractor
+                ? 'bg-sky-500/20 text-sky-300'
+                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+            }`}
+          >
+            <DraftingCompass className="h-3.5 w-3.5" />
+            {!compact && <span className="hidden 2xl:inline">Rapporteur</span>}
+          </button>
+        </div>
+
         {/* Bouton Coller (visible quand le presse-papiers interne contient une sélection) */}
-        {clipboardStrokes.length > 0 && !importedImage && (
+        {clipboardStrokes.length > 0 && (
           <button
             type="button"
             onClick={handlePasteClipboard}
@@ -1220,6 +1272,7 @@ export function AtelierView({
               ref={whiteboardRef}
               pageId={activePage.id}
               initialStrokes={activePage.strokes}
+              initialImages={activePage.images ?? []}
               tool={tool}
               color={activeColor}
               size={activeSize}
@@ -1227,9 +1280,13 @@ export function AtelierView({
               background={background}
               paperColor={paperColor}
               penOnly={penOnly}
+              showRuler={showRuler}
+              showProtractor={showProtractor}
               onHistoryChange={handleHistoryChange}
               onStrokesChange={handleStrokesChange}
+              onImagesChange={handleImagesChange}
               onLassoAiAction={(action, ids) => void handleLassoAiAction(action, ids)}
+              onAnalyzeImageRegion={(b64) => void handleAnalyzeImageRegion(b64)}
               onCopySelection={handleCopySelection}
               className="rounded-none"
             />
@@ -1271,6 +1328,23 @@ export function AtelierView({
             ) : (
               <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-[#0E1420]/92 px-2.5 py-2 shadow-2xl backdrop-blur-md">
                 {renderDrawingToolbarItems(true)}
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  title="Coller une photo sur la feuille (ou Ctrl+V)"
+                  aria-label="Importer photo"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-[#0B0F17] text-amber-300 transition-colors hover:border-amber-400/35 hover:bg-amber-400/10"
+                >
+                  <ImagePlus className="h-4 w-4" />
+                </button>
 
                 {/* Sélecteur de page compact */}
                 <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
@@ -1783,14 +1857,15 @@ export function AtelierView({
             </button>
           </div>
 
-          {/* Zone d'ardoise ou aperçu photo */}
+          {/* Zone d'ardoise */}
           <div className="relative h-[440px] sm:h-[520px] lg:h-[580px]">
-            <div className={importedImage ? 'hidden' : 'h-full w-full'}>
+            <div className="h-full w-full">
               {activePage ? (
                 <WhiteboardCanvas
                   ref={whiteboardRef}
                   pageId={activePage.id}
                   initialStrokes={activePage.strokes}
+                  initialImages={activePage.images ?? []}
                   tool={tool}
                   color={activeColor}
                   size={activeSize}
@@ -1798,11 +1873,15 @@ export function AtelierView({
                   background={background}
                   paperColor={paperColor}
                   penOnly={penOnly}
+                  showRuler={showRuler}
+                  showProtractor={showProtractor}
                   onHistoryChange={handleHistoryChange}
                   onStrokesChange={handleStrokesChange}
+                  onImagesChange={handleImagesChange}
                   onLassoAiAction={(action, ids) =>
                     void handleLassoAiAction(action, ids)
                   }
+                  onAnalyzeImageRegion={(b64) => void handleAnalyzeImageRegion(b64)}
                   onCopySelection={handleCopySelection}
                   className="rounded-none"
                 />
@@ -1820,40 +1899,12 @@ export function AtelierView({
               </div>
             )}
 
-            {importedImage && (
-              <div className="flex h-full w-full flex-col bg-[#0B0F17] p-4">
-                <div className="mb-3 flex items-center justify-between gap-2">
-                  <p className="truncate text-xs text-slate-400">
-                    Photo importée :{' '}
-                    <span className="font-medium text-slate-200">
-                      {importedImage.fileName}
-                    </span>
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setImportedImage(null)}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-[#131A26] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-400/35 hover:text-emerald-200"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Revenir au tableau
-                  </button>
-                </div>
-                <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-black/40 p-2">
-                  <img
-                    src={importedImage.dataUrl}
-                    alt="Aperçu du brouillon importé"
-                    className="max-h-full max-w-full rounded-lg object-contain"
-                  />
-                </div>
-              </div>
-            )}
-
-            {!importedImage && activePage && historyState.isEmpty && (
+            {activePage && historyState.isEmpty && (
               <div className="pointer-events-none absolute inset-x-0 bottom-12 flex justify-center px-4 sm:bottom-4">
                 <span className="rounded-full border border-white/10 bg-[#0B0F17]/85 px-3.5 py-1.5 text-center text-xs text-slate-300 backdrop-blur-sm">
                   {penOnly
                     ? 'Stylet seul : écrivez au stylet · 1 doigt déplace · 2 doigts zooment'
-                    : 'Cliquez sur Plein écran (F) pour écrire sur toute la tablette'}
+                    : 'Cliquez sur Plein écran (F), ou collez une photo (Ctrl+V) pour annoter autour'}
                 </span>
               </div>
             )}
@@ -1862,9 +1913,7 @@ export function AtelierView({
           {/* Barre d'action inférieure */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-white/10 bg-[#0E1420] px-4 py-3">
             <p className="text-xs text-slate-400">
-              {importedImage
-                ? 'Source active : photo importée'
-                : 'Source active : page complète (ou sélection au Lasso IA)'}
+              Source active : page complète (photos + annotations incluses) ou sélection au Lasso IA
             </p>
 
             <button

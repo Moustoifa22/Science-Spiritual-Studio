@@ -22,6 +22,16 @@ export interface VectorStroke {
 export type PageBackground = 'grid' | 'dots' | 'lined' | 'blank'
 export type PaperColor = 'dark' | 'white' | 'cream' | 'slate'
 
+export interface CanvasImage {
+  id: string
+  src: string
+  x: number
+  y: number
+  width: number
+  height: number
+  locked?: boolean
+}
+
 export interface AtelierNotebook {
   id: string
   title: string
@@ -38,6 +48,7 @@ export interface AtelierPage {
   background: PageBackground
   paperColor?: PaperColor
   strokes: VectorStroke[]
+  images?: CanvasImage[]
   backgroundImage?: string | null
   updatedAt: number
 }
@@ -185,7 +196,7 @@ export async function updatePageContent(
   patch: Partial<
     Pick<
       AtelierPage,
-      'strokes' | 'background' | 'paperColor' | 'title' | 'backgroundImage'
+      'strokes' | 'images' | 'background' | 'paperColor' | 'title' | 'backgroundImage'
     >
   >,
 ): Promise<void> {

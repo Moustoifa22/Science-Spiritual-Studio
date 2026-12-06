@@ -11,12 +11,32 @@ import {
   ClipboardCopy,
   Copy,
   HelpCircle,
+  Lock,
   RotateCcw,
   Sigma,
+  Sparkles,
+  Stamp,
   Trash2,
+  Unlock,
 } from 'lucide-react'
 import { getStroke } from 'perfect-freehand'
+import {
+  buildProtractorMarkStrokes,
+  detectRulerEdgeSnap,
+  drawProtractorOverlay,
+  drawRulerOverlay,
+  hitTestProtractor,
+  hitTestRuler,
+  normalizeAngleDeg,
+  projectOntoRulerEdge,
+  snapRulerAngleDeg,
+  type ProtractorHitPart,
+  type ProtractorState,
+  type RulerHitPart,
+  type RulerState,
+} from '../engine/geometryTools'
 import type {
+  CanvasImage,
   PageBackground,
   PaperColor,
   ShapeKind,
@@ -37,6 +57,7 @@ export interface WhiteboardHistoryState {
 export interface WhiteboardCanvasProps {
   pageId: string
   initialStrokes: VectorStroke[]
+  initialImages?: CanvasImage[]
   tool: WhiteboardTool
   color: string
   size: number
@@ -44,10 +65,14 @@ export interface WhiteboardCanvasProps {
   background: WhiteboardBackground
   paperColor: PaperColor
   penOnly: boolean
+  showRuler?: boolean
+  showProtractor?: boolean
   wheelZoom?: boolean
   onHistoryChange?: (state: WhiteboardHistoryState) => void
   onStrokesChange?: (strokes: VectorStroke[]) => void
+  onImagesChange?: (images: CanvasImage[]) => void
   onLassoAiAction?: (action: LassoAiAction, selectedIds: string[]) => void
+  onAnalyzeImageRegion?: (imageBase64: string) => void
   onCopySelection?: (strokes: VectorStroke[]) => void
   className?: string
 }
@@ -55,6 +80,7 @@ export interface WhiteboardCanvasProps {
 export interface WhiteboardCanvasHandle {
   exportPngBase64: () => string | null
   exportSelectionPngBase64: (selectedIds: string[]) => string | null
+  insertImage: (img: { src: string; width: number; height: number }) => void
   pasteStrokes: (strokes: VectorStroke[]) => void
   getStrokes: () => VectorStroke[]
   clearSelection: () => void
@@ -99,6 +125,28 @@ interface ResizeSession {
   startBounds: WorldBounds
   snapshotStrokes: VectorStroke[]
   moved: boolean
+}
+
+interface ImageInteraction {
+  mode: 'move' | 'resize'
+  imageId: string
+  handle?: ResizeHandleId
+  startWorld: { x: number; y: number }
+  startRect: { x: number; y: number; width: number; height: number }
+  moved: boolean
+}
+
+interface RulerInteraction {
+  part: Exclude<RulerHitPart, null>
+  startWorld: { x: number; y: number }
+  startRuler: RulerState
+  startAngleOffset: number
+}
+
+interface ProtractorInteraction {
+  part: Exclude<ProtractorHitPart, null>
+  startWorld: { x: number; y: number }
+  startProtractor: ProtractorState
 }
 
 export const PAPER_THEMES: Record<
@@ -291,6 +339,7 @@ function drawArrowHead(
 function drawVectorShape(
   ctx: CanvasRenderingContext2D,
   stroke: VectorStroke,
+  isDrawingPreview = false,
 ): void {
   if (stroke.points.length < 2) return
   const p1 = stroke.points[0]
@@ -338,14 +387,48 @@ function drawVectorShape(
     return
   }
 
+  // Centered circle: p1 = center (xc, yc), p2 = point on circumference defining radius R
   if (shapeType === 'circle') {
-    const cx = (p1.x + p2.x) / 2
-    const cy = (p1.y + p2.y) / 2
-    const rx = Math.abs(p2.x - p1.x) / 2
-    const ry = Math.abs(p2.y - p1.y) / 2
+    const cx = p1.x
+    const cy = p1.y
+    const r = Math.max(1, Math.hypot(p2.x - cx, p2.y - cy))
+
     ctx.beginPath()
-    ctx.ellipse(cx, cy, Math.max(1, rx), Math.max(1, ry), 0, 0, Math.PI * 2)
+    ctx.arc(cx, cy, r, 0, Math.PI * 2)
     ctx.stroke()
+
+    // Discrete central crosshair reticle (always visible to align Mohr circles / origins)
+    const cross = 5
+    ctx.save()
+    ctx.lineWidth = Math.max(1, lineWidth * 0.6)
+    ctx.globalAlpha = 0.78
+    ctx.beginPath()
+    ctx.moveTo(cx - cross, cy)
+    ctx.lineTo(cx + cross, cy)
+    ctx.moveTo(cx, cy - cross)
+    ctx.lineTo(cx, cy + cross)
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(cx, cy, 2, 0, Math.PI * 2)
+    ctx.fill()
+
+    // Live radius line & readout during drawing
+    if (isDrawingPreview && r > 12) {
+      ctx.setLineDash([4, 4])
+      ctx.beginPath()
+      ctx.moveTo(cx, cy)
+      ctx.lineTo(p2.x, p2.y)
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      const mx = (cx + p2.x) / 2
+      const my = (cy + p2.y) / 2
+      const radiusGridUnits = (r / 28).toFixed(1)
+      ctx.font = '600 11px ui-monospace, monospace'
+      ctx.fillText(`R = ${radiusGridUnits} u`, mx + 6, my - 6)
+    }
+    ctx.restore()
+
     ctx.restore()
     return
   }
@@ -411,9 +494,10 @@ function drawVectorShape(
 function drawAnyStroke(
   ctx: CanvasRenderingContext2D,
   stroke: VectorStroke,
+  isPreview = false,
 ): void {
   if (stroke.kind === 'shape') {
-    drawVectorShape(ctx, stroke)
+    drawVectorShape(ctx, stroke, isPreview)
     return
   }
   drawFreehandStroke(ctx, stroke)
@@ -435,11 +519,11 @@ function drawStrokeListLayered(
 
   for (const stroke of strokes) {
     if (stroke.kind !== 'highlighter') {
-      drawAnyStroke(ctx, stroke)
+      drawAnyStroke(ctx, stroke, false)
     }
   }
   if (activeStroke && activeStroke.kind !== 'highlighter') {
-    drawAnyStroke(ctx, activeStroke)
+    drawAnyStroke(ctx, activeStroke, true)
   }
 }
 
@@ -577,6 +661,14 @@ function strokeHitTest(
       return distToSegmentSquared(x, y, p1.x, p1.y, p2.x, p2.y) <= hitRadiusSq
     }
 
+    if (shapeType === 'circle') {
+      const r = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+      const distToCenter = Math.hypot(x - p1.x, y - p1.y)
+      return (
+        Math.abs(distToCenter - r) <= hitRadius || distToCenter <= hitRadius
+      )
+    }
+
     const minX = Math.min(p1.x, p2.x) - hitRadius
     const maxX = Math.max(p1.x, p2.x) + hitRadius
     const minY = Math.min(p1.y, p2.y) - hitRadius
@@ -674,14 +766,38 @@ function isStrokeInLasso(
   return sampled > 0 && insideCount / sampled >= 0.5
 }
 
-function computeStrokesBounds(strokes: VectorStroke[]): WorldBounds | null {
+function computeContentBounds(
+  strokes: VectorStroke[],
+  images: CanvasImage[] = [],
+): WorldBounds | null {
   let minX = Infinity
   let minY = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
 
+  for (const img of images) {
+    if (img.x < minX) minX = img.x
+    if (img.y < minY) minY = img.y
+    if (img.x + img.width > maxX) maxX = img.x + img.width
+    if (img.y + img.height > maxY) maxY = img.y + img.height
+  }
+
   for (const stroke of strokes) {
     const pad = Math.max(6, stroke.size * 0.6)
+    if (stroke.kind === 'shape' && stroke.shapeType === 'circle' && stroke.points.length >= 2) {
+      const cx = stroke.points[0].x
+      const cy = stroke.points[0].y
+      const r = Math.hypot(
+        stroke.points[1].x - cx,
+        stroke.points[1].y - cy,
+      )
+      minX = Math.min(minX, cx - r - pad)
+      minY = Math.min(minY, cy - r - pad)
+      maxX = Math.max(maxX, cx + r + pad)
+      maxY = Math.max(maxY, cy + r + pad)
+      continue
+    }
+
     for (const pt of stroke.points) {
       if (pt.x - pad < minX) minX = pt.x - pad
       if (pt.y - pad < minY) minY = pt.y - pad
@@ -694,13 +810,29 @@ function computeStrokesBounds(strokes: VectorStroke[]): WorldBounds | null {
   return { minX, minY, maxX, maxY }
 }
 
-function renderStrokesToPngBase64(
+function drawCanvasImages(
+  ctx: CanvasRenderingContext2D,
+  images: CanvasImage[],
+  imageCache: Map<string, HTMLImageElement>,
+): void {
+  for (const item of images) {
+    const el = imageCache.get(item.id)
+    if (el && el.complete && el.naturalWidth > 0) {
+      ctx.drawImage(el, item.x, item.y, item.width, item.height)
+    }
+  }
+}
+
+function renderSceneToPngBase64(
   strokes: VectorStroke[],
+  images: CanvasImage[],
+  imageCache: Map<string, HTMLImageElement>,
   bgColor: string,
+  boundsOverride?: WorldBounds,
   minSize?: { width: number; height: number },
   margin = 40,
 ): string | null {
-  const bounds = computeStrokesBounds(strokes)
+  const bounds = boundsOverride ?? computeContentBounds(strokes, images)
   if (!bounds) return null
 
   const contentMinX = minSize
@@ -736,6 +868,7 @@ function renderStrokesToPngBase64(
   ctx.fillRect(0, 0, worldW, worldH)
 
   ctx.translate(-contentMinX, -contentMinY)
+  drawCanvasImages(ctx, images, imageCache)
   drawStrokeListLayered(ctx, strokes)
 
   const dataUrl = offscreen.toDataURL('image/png')
@@ -750,6 +883,7 @@ export const WhiteboardCanvas = forwardRef<
   {
     pageId,
     initialStrokes,
+    initialImages = [],
     tool,
     color,
     size,
@@ -757,10 +891,14 @@ export const WhiteboardCanvas = forwardRef<
     background,
     paperColor,
     penOnly,
+    showRuler = false,
+    showProtractor = false,
     wheelZoom = false,
     onHistoryChange,
     onStrokesChange,
+    onImagesChange,
     onLassoAiAction,
+    onAnalyzeImageRegion,
     onCopySelection,
     className = '',
   },
@@ -770,21 +908,60 @@ export const WhiteboardCanvas = forwardRef<
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
 
   const strokesRef = useRef<VectorStroke[]>([])
+  const imagesRef = useRef<CanvasImage[]>([])
+  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map())
+
   const undoStackRef = useRef<VectorStroke[][]>([])
   const redoStackRef = useRef<VectorStroke[][]>([])
   const activeStrokeRef = useRef<VectorStroke | null>(null)
+  const snappedRulerEdgeRef = useRef<'top' | 'bottom' | null>(null)
 
-  // Lasso & Selection & Resize state
+  // Selection (strokes OR single image)
   const lassoPathRef = useRef<Array<{ x: number; y: number }>>([])
   const selectedIdsRef = useRef<Set<string>>(new Set())
+  const selectedImageIdRef = useRef<string | null>(null)
+
   const isDraggingSelectionRef = useRef(false)
   const dragSelectionSnapshotRef = useRef<VectorStroke[] | null>(null)
   const dragLastWorldRef = useRef<{ x: number; y: number } | null>(null)
   const dragMovedRef = useRef(false)
   const resizeSessionRef = useRef<ResizeSession | null>(null)
+  const imageInteractionRef = useRef<ImageInteraction | null>(null)
+
+  // Geometry overlays (Ruler & Protractor)
+  const rulerRef = useRef<RulerState>({
+    x: 360,
+    y: 260,
+    length: 440,
+    thickness: 52,
+    angleDeg: 0,
+  })
+  const protractorRef = useRef<ProtractorState>({
+    x: 360,
+    y: 280,
+    radius: 135,
+    rotationDeg: 0,
+    mode: '180',
+    measureAngleDeg: 45,
+  })
+  const rulerInteractionRef = useRef<RulerInteraction | null>(null)
+  const protractorInteractionRef = useRef<ProtractorInteraction | null>(null)
+
+  const [protractorUi, setProtractorUi] = useState<{
+    mode: '180' | '360'
+    measureAngleDeg: number
+  }>({ mode: '180', measureAngleDeg: 45 })
 
   const [selectionUi, setSelectionUi] = useState<{
     ids: string[]
+    screenLeft: number
+    screenTop: number
+    screenWidth: number
+  } | null>(null)
+
+  const [selectedImageUi, setSelectedImageUi] = useState<{
+    id: string
+    locked: boolean
     screenLeft: number
     screenTop: number
     screenWidth: number
@@ -815,33 +992,59 @@ export const WhiteboardCanvas = forwardRef<
   })
   const backgroundRef = useRef<WhiteboardBackground>(background)
   const paperColorRef = useRef<PaperColor>(paperColor)
+  const showRulerRef = useRef(showRuler)
+  const showProtractorRef = useRef(showProtractor)
 
   const syncSelectionUi = useCallback(() => {
+    // Stroke selection UI
     const ids = Array.from(selectedIdsRef.current)
     if (ids.length === 0) {
       setSelectionUi(null)
-      return
+    } else {
+      const selectedStrokes = strokesRef.current.filter(
+        (s) => s.id && selectedIdsRef.current.has(s.id),
+      )
+      const bounds = computeContentBounds(selectedStrokes)
+      if (!bounds) {
+        selectedIdsRef.current.clear()
+        setSelectionUi(null)
+      } else {
+        const cam = cameraRef.current
+        const screenLeft = bounds.minX * cam.scale + cam.offsetX
+        const screenTop = bounds.minY * cam.scale + cam.offsetY
+        const screenRight = bounds.maxX * cam.scale + cam.offsetX
+        setSelectionUi({
+          ids,
+          screenLeft,
+          screenTop,
+          screenWidth: Math.max(40, screenRight - screenLeft),
+        })
+      }
     }
-    const selectedStrokes = strokesRef.current.filter(
-      (s) => s.id && selectedIdsRef.current.has(s.id),
-    )
-    const bounds = computeStrokesBounds(selectedStrokes)
-    if (!bounds) {
-      selectedIdsRef.current.clear()
-      setSelectionUi(null)
-      return
-    }
-    const cam = cameraRef.current
-    const screenLeft = bounds.minX * cam.scale + cam.offsetX
-    const screenTop = bounds.minY * cam.scale + cam.offsetY
-    const screenRight = bounds.maxX * cam.scale + cam.offsetX
 
-    setSelectionUi({
-      ids,
-      screenLeft,
-      screenTop,
-      screenWidth: Math.max(40, screenRight - screenLeft),
-    })
+    // Image selection UI
+    const imgId = selectedImageIdRef.current
+    if (!imgId) {
+      setSelectedImageUi(null)
+    } else {
+      const img = imagesRef.current.find((it) => it.id === imgId)
+      if (!img) {
+        selectedImageIdRef.current = null
+        setSelectedImageUi(null)
+      } else {
+        const cam = cameraRef.current
+        const screenLeft = img.x * cam.scale + cam.offsetX
+        const screenTop = img.y * cam.scale + cam.offsetY
+        const screenWidth = img.width * cam.scale
+        setSelectedImageUi({
+          id: img.id,
+          locked: Boolean(img.locked),
+          screenLeft,
+          screenTop,
+          screenWidth: Math.max(40, screenWidth),
+        })
+      }
+    }
   }, [])
 
   const syncCameraUi = useCallback(() => {
@@ -852,7 +1055,7 @@ export const WhiteboardCanvas = forwardRef<
         Math.abs(cam.offsetX) > 2 ||
         Math.abs(cam.offsetY) > 2,
     )
-    if (selectedIdsRef.current.size > 0) {
+    if (selectedIdsRef.current.size > 0 || selectedImageIdRef.current) {
       syncSelectionUi()
     }
   }, [syncSelectionUi])
@@ -861,13 +1064,17 @@ export const WhiteboardCanvas = forwardRef<
     onHistoryChange?.({
       canUndo: undoStackRef.current.length > 0,
       canRedo: redoStackRef.current.length > 0,
-      isEmpty: strokesRef.current.length === 0,
+      isEmpty: strokesRef.current.length === 0 && imagesRef.current.length === 0,
     })
   }, [onHistoryChange])
 
   const emitStrokes = useCallback(() => {
     onStrokesChange?.([...strokesRef.current])
   }, [onStrokesChange])
+
+  const emitImages = useCallback(() => {
+    onImagesChange?.([...imagesRef.current])
+  }, [onImagesChange])
 
   const redraw = useCallback(() => {
     const canvas = canvasRef.current
@@ -884,6 +1091,7 @@ export const WhiteboardCanvas = forwardRef<
     ctx.save()
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
+    // 1. Paper & Pattern
     drawWorldBackground(
       ctx,
       width,
@@ -896,9 +1104,13 @@ export const WhiteboardCanvas = forwardRef<
     ctx.translate(cam.offsetX, cam.offsetY)
     ctx.scale(cam.scale, cam.scale)
 
+    // 2. Canvas Images (underneath highlighters, shapes & pen ink!)
+    drawCanvasImages(ctx, imagesRef.current, imageCacheRef.current)
+
+    // 3. Highlighters, Pen & Shapes
     drawStrokeListLayered(ctx, strokesRef.current, activeStrokeRef.current)
 
-    // Draw Lasso polygon in progress
+    // 4. Lasso polygon in progress
     if (lassoPathRef.current.length > 1) {
       ctx.save()
       ctx.strokeStyle = '#10B981'
@@ -916,28 +1128,34 @@ export const WhiteboardCanvas = forwardRef<
       ctx.restore()
     }
 
-    // Draw dashed bounding box + 8 resize handles around selected strokes
+    // 5. Stroke selection box + 8 handles
     if (selectedIdsRef.current.size > 0) {
       const selectedStrokes = strokesRef.current.filter(
         (s) => s.id && selectedIdsRef.current.has(s.id),
       )
-      const bounds = computeStrokesBounds(selectedStrokes)
+      const bounds = computeContentBounds(selectedStrokes)
       if (bounds) {
         ctx.save()
         ctx.strokeStyle = '#F59E0B'
         ctx.fillStyle = 'rgba(245, 158, 11, 0.06)'
         ctx.lineWidth = 1.5 / cam.scale
         ctx.setLineDash([6 / cam.scale, 4 / cam.scale])
-        const w = bounds.maxX - bounds.minX
-        const h = bounds.maxY - bounds.minY
-        ctx.fillRect(bounds.minX, bounds.minY, w, h)
-        ctx.strokeRect(bounds.minX, bounds.minY, w, h)
+        ctx.fillRect(
+          bounds.minX,
+          bounds.minY,
+          bounds.maxX - bounds.minX,
+          bounds.maxY - bounds.minY,
+        )
+        ctx.strokeRect(
+          bounds.minX,
+          bounds.minY,
+          bounds.maxX - bounds.minX,
+          bounds.maxY - bounds.minY,
+        )
 
-        // 8 resize handles (4 corners + 4 mid-edges)
         ctx.setLineDash([])
         const handleRadius = 5.5 / cam.scale
-        const handles = getHandlePositions(bounds)
-        for (const handle of handles) {
+        for (const handle of getHandlePositions(bounds)) {
           ctx.beginPath()
           ctx.arc(handle.x, handle.y, handleRadius, 0, Math.PI * 2)
           ctx.fillStyle = '#0F172A'
@@ -950,16 +1168,77 @@ export const WhiteboardCanvas = forwardRef<
       }
     }
 
+    // 6. Selected Image box + 8 handles
+    if (selectedImageIdRef.current) {
+      const img = imagesRef.current.find((it) => it.id === selectedImageIdRef.current)
+      if (img) {
+        const bounds: WorldBounds = {
+          minX: img.x,
+          minY: img.y,
+          maxX: img.x + img.width,
+          maxY: img.y + img.height,
+        }
+        ctx.save()
+        ctx.strokeStyle = img.locked ? '#94A3B8' : '#34D399'
+        ctx.lineWidth = 1.75 / cam.scale
+        ctx.setLineDash([6 / cam.scale, 4 / cam.scale])
+        ctx.strokeRect(img.x, img.y, img.width, img.height)
+
+        if (!img.locked) {
+          ctx.setLineDash([])
+          const handleRadius = 5.5 / cam.scale
+          for (const handle of getHandlePositions(bounds)) {
+            ctx.beginPath()
+            ctx.arc(handle.x, handle.y, handleRadius, 0, Math.PI * 2)
+            ctx.fillStyle = '#0F172A'
+            ctx.fill()
+            ctx.lineWidth = 2 / cam.scale
+            ctx.strokeStyle = '#34D399'
+            ctx.stroke()
+          }
+        }
+        ctx.restore()
+      }
+    }
+
+    // 7. Interactive Geometry Overlays (Ruler & Protractor)
+    if (showRulerRef.current) {
+      drawRulerOverlay(ctx, rulerRef.current, cam.scale)
+    }
+    if (showProtractorRef.current) {
+      drawProtractorOverlay(ctx, protractorRef.current, cam.scale)
+    }
+
     ctx.restore()
   }, [])
 
+  const preloadImages = useCallback(
+    (items: CanvasImage[]) => {
+      for (const item of items) {
+        const cached = imageCacheRef.current.get(item.id)
+        if (cached && cached.src === item.src) continue
+        const el = new Image()
+        el.onload = () => redraw()
+        el.src = item.src
+        imageCacheRef.current.set(item.id, el)
+      }
+    },
+    [redraw],
+  )
+
   const clearSelection = useCallback(() => {
-    if (selectedIdsRef.current.size === 0 && lassoPathRef.current.length === 0) {
+    if (
+      selectedIdsRef.current.size === 0 &&
+      !selectedImageIdRef.current &&
+      lassoPathRef.current.length === 0
+    ) {
       return
     }
     selectedIdsRef.current.clear()
+    selectedImageIdRef.current = null
     lassoPathRef.current = []
     setSelectionUi(null)
+    setSelectedImageUi(null)
     redraw()
   }, [redraw])
 
@@ -980,29 +1259,63 @@ export const WhiteboardCanvas = forwardRef<
   }, [paperColor, redraw])
 
   useEffect(() => {
+    showRulerRef.current = showRuler
+    if (showRuler && dimensionsRef.current.width > 0) {
+      const cam = cameraRef.current
+      rulerRef.current = {
+        ...rulerRef.current,
+        x: (dimensionsRef.current.width / 2 - cam.offsetX) / cam.scale,
+        y: (dimensionsRef.current.height / 2 - cam.offsetY) / cam.scale,
+      }
+    }
+    redraw()
+  }, [showRuler, redraw])
+
+  useEffect(() => {
+    showProtractorRef.current = showProtractor
+    if (showProtractor && dimensionsRef.current.width > 0) {
+      const cam = cameraRef.current
+      protractorRef.current = {
+        ...protractorRef.current,
+        x: (dimensionsRef.current.width / 2 - cam.offsetX) / cam.scale,
+        y: (dimensionsRef.current.height / 2 - cam.offsetY) / cam.scale,
+      }
+    }
+    redraw()
+  }, [showProtractor, redraw])
+
+  useEffect(() => {
     wheelZoomRef.current = wheelZoom
   }, [wheelZoom])
 
-  // Clear selection when switching to pen / highlighter / eraser (keep for lasso & shape)
   useEffect(() => {
     if (tool !== 'lasso' && tool !== 'shape') {
       clearSelection()
     }
   }, [tool, clearSelection])
 
-  // Load page strokes whenever pageId changes
+  // Load page strokes & images whenever pageId changes
   useEffect(() => {
     strokesRef.current = normalizeStrokes(initialStrokes)
+    imagesRef.current = (initialImages ?? []).map((it) => ({ ...it }))
+    imageCacheRef.current.clear()
+    preloadImages(imagesRef.current)
+
     undoStackRef.current = []
     redoStackRef.current = []
     activeStrokeRef.current = null
     lassoPathRef.current = []
     selectedIdsRef.current.clear()
+    selectedImageIdRef.current = null
     setSelectionUi(null)
+    setSelectedImageUi(null)
     drawPointerIdRef.current = null
     panPointerIdRef.current = null
     pinchSnapshotRef.current = null
     resizeSessionRef.current = null
+    imageInteractionRef.current = null
+    rulerInteractionRef.current = null
+    protractorInteractionRef.current = null
     activePointersRef.current.clear()
     isErasingRef.current = false
     eraseSnapshotRef.current = null
@@ -1056,7 +1369,7 @@ export const WhiteboardCanvas = forwardRef<
     }
   }, [])
 
-  // Native non-passive wheel listener for smooth Ctrl+Wheel zoom toward cursor
+  // Native non-passive wheel listener for Ctrl+Wheel zoom toward cursor
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -1092,7 +1405,7 @@ export const WhiteboardCanvas = forwardRef<
     }
   }, [redraw, syncCameraUi])
 
-  // ResizeObserver for crisp HiDPI rendering
+  // ResizeObserver for HiDPI canvas
   useEffect(() => {
     const container = containerRef.current
     const canvas = canvasRef.current
@@ -1111,32 +1424,31 @@ export const WhiteboardCanvas = forwardRef<
       canvas.style.height = `${height}px`
 
       redraw()
-      if (selectedIdsRef.current.size > 0) {
+      if (selectedIdsRef.current.size > 0 || selectedImageIdRef.current) {
         syncSelectionUi()
       }
     }
 
     syncSize()
-
-    const observer = new ResizeObserver(() => {
-      syncSize()
-    })
+    const observer = new ResizeObserver(() => syncSize())
     observer.observe(container)
-
-    return () => {
-      observer.disconnect()
-    }
+    return () => observer.disconnect()
   }, [redraw, syncSelectionUi])
 
   useImperativeHandle(
     ref,
     () => ({
       exportPngBase64: () => {
-        if (strokesRef.current.length === 0) return null
+        if (strokesRef.current.length === 0 && imagesRef.current.length === 0) {
+          return null
+        }
         const theme = PAPER_THEMES[paperColorRef.current] ?? PAPER_THEMES.dark
-        return renderStrokesToPngBase64(
+        return renderSceneToPngBase64(
           strokesRef.current,
+          imagesRef.current,
+          imageCacheRef.current,
           theme.bg,
+          undefined,
           {
             width: Math.max(dimensionsRef.current.width, 640),
             height: Math.max(dimensionsRef.current.height, 420),
@@ -1150,12 +1462,63 @@ export const WhiteboardCanvas = forwardRef<
           (s) => s.id && idSet.has(s.id),
         )
         if (subset.length === 0) return null
+        const bounds = computeContentBounds(subset)
+        if (!bounds) return null
+        // Include any images intersecting the selected strokes bounds
+        const overlappingImages = imagesRef.current.filter(
+          (img) =>
+            img.x <= bounds.maxX &&
+            img.x + img.width >= bounds.minX &&
+            img.y <= bounds.maxY &&
+            img.y + img.height >= bounds.minY,
+        )
         const theme = PAPER_THEMES[paperColorRef.current] ?? PAPER_THEMES.dark
-        return renderStrokesToPngBase64(subset, theme.bg, undefined, 36)
+        return renderSceneToPngBase64(
+          subset,
+          overlappingImages,
+          imageCacheRef.current,
+          theme.bg,
+          bounds,
+          undefined,
+          36,
+        )
+      },
+      insertImage: ({ src, width, height }) => {
+        const cam = cameraRef.current
+        const viewW = Math.max(320, dimensionsRef.current.width)
+        const viewH = Math.max(240, dimensionsRef.current.height)
+
+        const maxDisplayW = (viewW * 0.58) / cam.scale
+        const maxDisplayH = (viewH * 0.58) / cam.scale
+        const scaleFit = Math.min(1, maxDisplayW / width, maxDisplayH / height)
+        const targetW = Math.max(80, Math.round(width * scaleFit))
+        const targetH = Math.max(60, Math.round(height * scaleFit))
+
+        const centerWorldX = (viewW / 2 - cam.offsetX) / cam.scale
+        const centerWorldY = (viewH / 2 - cam.offsetY) / cam.scale
+
+        const newImg: CanvasImage = {
+          id: makeStrokeId(),
+          src,
+          x: Math.round(centerWorldX - targetW / 2),
+          y: Math.round(centerWorldY - targetH / 2),
+          width: targetW,
+          height: targetH,
+          locked: false,
+        }
+
+        imagesRef.current = [...imagesRef.current, newImg]
+        preloadImages([newImg])
+        selectedIdsRef.current.clear()
+        selectedImageIdRef.current = newImg.id
+        syncSelectionUi()
+        redraw()
+        emitHistory()
+        emitImages()
       },
       pasteStrokes: (incoming: VectorStroke[]) => {
         if (incoming.length === 0) return
-        const bounds = computeStrokesBounds(incoming)
+        const bounds = computeContentBounds(incoming)
         const cam = cameraRef.current
         const viewCenterWorldX =
           (dimensionsRef.current.width / 2 - cam.offsetX) / cam.scale
@@ -1189,6 +1552,7 @@ export const WhiteboardCanvas = forwardRef<
         undoStackRef.current.push([...strokesRef.current])
         redoStackRef.current = []
         strokesRef.current = [...strokesRef.current, ...clones]
+        selectedImageIdRef.current = null
         selectedIdsRef.current = newIds
         redraw()
         syncSelectionUi()
@@ -1221,20 +1585,139 @@ export const WhiteboardCanvas = forwardRef<
         emitStrokes()
       },
       clear: () => {
-        if (strokesRef.current.length === 0) return
-        undoStackRef.current.push([...strokesRef.current])
-        redoStackRef.current = []
-        strokesRef.current = []
+        if (strokesRef.current.length === 0 && imagesRef.current.length === 0) {
+          return
+        }
+        if (strokesRef.current.length > 0) {
+          undoStackRef.current.push([...strokesRef.current])
+          redoStackRef.current = []
+          strokesRef.current = []
+          emitStrokes()
+        }
+        if (imagesRef.current.length > 0) {
+          imagesRef.current = []
+          imageCacheRef.current.clear()
+          emitImages()
+        }
         activeStrokeRef.current = null
         selectedIdsRef.current.clear()
+        selectedImageIdRef.current = null
         setSelectionUi(null)
+        setSelectedImageUi(null)
         redraw()
         emitHistory()
-        emitStrokes()
       },
     }),
-    [clearSelection, emitHistory, emitStrokes, redraw, resetView, syncSelectionUi],
+    [
+      clearSelection,
+      emitHistory,
+      emitImages,
+      emitStrokes,
+      preloadImages,
+      redraw,
+      resetView,
+      syncSelectionUi,
+    ],
   )
+
+  const handleToggleLockImage = () => {
+    const imgId = selectedImageIdRef.current
+    if (!imgId) return
+    imagesRef.current = imagesRef.current.map((img) =>
+      img.id === imgId ? { ...img, locked: !img.locked } : img,
+    )
+    syncSelectionUi()
+    redraw()
+    emitImages()
+  }
+
+  const handleDuplicateImage = () => {
+    const imgId = selectedImageIdRef.current
+    if (!imgId) return
+    const target = imagesRef.current.find((img) => img.id === imgId)
+    if (!target) return
+    const clone: CanvasImage = {
+      ...target,
+      id: makeStrokeId(),
+      x: target.x + 28,
+      y: target.y + 28,
+      locked: false,
+    }
+    imagesRef.current = [...imagesRef.current, clone]
+    preloadImages([clone])
+    selectedImageIdRef.current = clone.id
+    syncSelectionUi()
+    redraw()
+    emitImages()
+  }
+
+  const handleDeleteImage = () => {
+    const imgId = selectedImageIdRef.current
+    if (!imgId) return
+    imagesRef.current = imagesRef.current.filter((img) => img.id !== imgId)
+    imageCacheRef.current.delete(imgId)
+    selectedImageIdRef.current = null
+    setSelectedImageUi(null)
+    redraw()
+    emitHistory()
+    emitImages()
+  }
+
+  const handleAnalyzeSelectedImage = () => {
+    const imgId = selectedImageIdRef.current
+    if (!imgId || !onAnalyzeImageRegion) return
+    const img = imagesRef.current.find((it) => it.id === imgId)
+    if (!img) return
+    const bounds: WorldBounds = {
+      minX: img.x,
+      minY: img.y,
+      maxX: img.x + img.width,
+      maxY: img.y + img.height,
+    }
+    const theme = PAPER_THEMES[paperColorRef.current] ?? PAPER_THEMES.dark
+    const base64 = renderSceneToPngBase64(
+      strokesRef.current,
+      [img],
+      imageCacheRef.current,
+      theme.bg,
+      bounds,
+      undefined,
+      24,
+    )
+    if (base64) {
+      onAnalyzeImageRegion(base64)
+    }
+  }
+
+  const handleMarkProtractorAngle = () => {
+    const newStrokes = buildProtractorMarkStrokes(
+      protractorRef.current,
+      color,
+      size,
+      makeStrokeId,
+    )
+    undoStackRef.current.push([...strokesRef.current])
+    redoStackRef.current = []
+    strokesRef.current = [...strokesRef.current, ...newStrokes]
+    redraw()
+    emitHistory()
+    emitStrokes()
+  }
+
+  const handleToggleProtractorMode = () => {
+    const nextMode = protractorRef.current.mode === '180' ? '360' : '180'
+    const nextAngle =
+      nextMode === '180'
+        ? clamp(protractorRef.current.measureAngleDeg, 0, 180)
+        : protractorRef.current.measureAngleDeg
+    protractorRef.current = {
+      ...protractorRef.current,
+      mode: nextMode,
+      measureAngleDeg: nextAngle,
+    }
+    setProtractorUi({ mode: nextMode, measureAngleDeg: nextAngle })
+    redraw()
+  }
 
   const handleCopySelection = () => {
     if (selectedIdsRef.current.size === 0) return
@@ -1319,8 +1802,12 @@ export const WhiteboardCanvas = forwardRef<
 
   const cancelInProgressDraw = () => {
     activeStrokeRef.current = null
+    snappedRulerEdgeRef.current = null
     lassoPathRef.current = []
     drawPointerIdRef.current = null
+    rulerInteractionRef.current = null
+    protractorInteractionRef.current = null
+    imageInteractionRef.current = null
     if (resizeSessionRef.current) {
       if (resizeSessionRef.current.moved) {
         strokesRef.current = resizeSessionRef.current.snapshotStrokes
@@ -1382,7 +1869,7 @@ export const WhiteboardCanvas = forwardRef<
     }
   }
 
-  const applyResize = (wx: number, wy: number) => {
+  const applyStrokeResize = (wx: number, wy: number) => {
     const session = resizeSessionRef.current
     if (!session) return
 
@@ -1394,18 +1881,10 @@ export const WhiteboardCanvas = forwardRef<
     let nextMinY = startBounds.minY
     let nextMaxY = startBounds.maxY
 
-    if (handle.includes('w')) {
-      nextMinX = Math.min(wx, startBounds.maxX - minSize)
-    }
-    if (handle.includes('e')) {
-      nextMaxX = Math.max(wx, startBounds.minX + minSize)
-    }
-    if (handle.includes('n')) {
-      nextMinY = Math.min(wy, startBounds.maxY - minSize)
-    }
-    if (handle.includes('s')) {
-      nextMaxY = Math.max(wy, startBounds.minY + minSize)
-    }
+    if (handle.includes('w')) nextMinX = Math.min(wx, startBounds.maxX - minSize)
+    if (handle.includes('e')) nextMaxX = Math.max(wx, startBounds.minX + minSize)
+    if (handle.includes('n')) nextMinY = Math.min(wy, startBounds.maxY - minSize)
+    if (handle.includes('s')) nextMaxY = Math.max(wy, startBounds.minY + minSize)
 
     const oldW = Math.max(1, startBounds.maxX - startBounds.minX)
     const oldH = Math.max(1, startBounds.maxY - startBounds.minY)
@@ -1419,6 +1898,18 @@ export const WhiteboardCanvas = forwardRef<
 
     strokesRef.current = snapshotStrokes.map((s) => {
       if (!s.id || !selectedIdsRef.current.has(s.id)) return s
+      if (s.kind === 'shape' && s.shapeType === 'circle' && s.points.length >= 2) {
+        const newCx = (nextMinX + nextMaxX) / 2
+        const newCy = (nextMinY + nextMaxY) / 2
+        const newR = Math.max(8, Math.min(newW, newH) / 2)
+        return {
+          ...s,
+          points: [
+            { ...s.points[0], x: newCx, y: newCy },
+            { ...s.points[1], x: newCx + newR, y: newCy },
+          ],
+        }
+      }
       return {
         ...s,
         points: s.points.map((pt) => ({
@@ -1431,6 +1922,66 @@ export const WhiteboardCanvas = forwardRef<
 
     redraw()
     syncSelectionUi()
+  }
+
+  const applyImageInteraction = (wx: number, wy: number) => {
+    const inter = imageInteractionRef.current
+    if (!inter) return
+
+    const { mode, imageId, handle, startWorld, startRect } = inter
+    inter.moved = true
+
+    if (mode === 'move') {
+      const dx = wx - startWorld.x
+      const dy = wy - startWorld.y
+      imagesRef.current = imagesRef.current.map((img) =>
+        img.id === imageId
+          ? { ...img, x: startRect.x + dx, y: startRect.y + dy }
+          : img,
+      )
+      redraw()
+      syncSelectionUi()
+      return
+    }
+
+    if (mode === 'resize' && handle) {
+      const minDim = 40
+      const aspect = startRect.width / Math.max(1, startRect.height)
+      let x = startRect.x
+      let y = startRect.y
+      let w = startRect.width
+      let h = startRect.height
+
+      const right = startRect.x + startRect.width
+      const bottom = startRect.y + startRect.height
+
+      if (handle.includes('e')) w = Math.max(minDim, wx - startRect.x)
+      if (handle.includes('s')) h = Math.max(minDim, wy - startRect.y)
+      if (handle.includes('w')) {
+        x = Math.min(wx, right - minDim)
+        w = right - x
+      }
+      if (handle.includes('n')) {
+        y = Math.min(wy, bottom - minDim)
+        h = bottom - y
+      }
+
+      // Preserve aspect ratio on the 4 corner handles
+      const isCorner = handle.length === 2
+      if (isCorner) {
+        const nextH = Math.max(minDim, w / aspect)
+        if (handle.includes('n')) {
+          y = bottom - nextH
+        }
+        h = nextH
+      }
+
+      imagesRef.current = imagesRef.current.map((img) =>
+        img.id === imageId ? { ...img, x, y, width: w, height: h } : img,
+      )
+      redraw()
+      syncSelectionUi()
+    }
   }
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1477,14 +2028,144 @@ export const WhiteboardCanvas = forwardRef<
       event.pointerType === 'pen' && event.pressure > 0 ? event.pressure : 0.5
     const worldPt = screenToWorld(screenPos.x, screenPos.y, pressure)
 
-    // If a selection is currently active (e.g. Lasso OR freshly drawn Shape),
-    // allow grabbing any of the 8 resize handles OR dragging inside the selection box!
+    // 1. Check Protractor overlay interaction first
+    if (showProtractorRef.current) {
+      const part = hitTestProtractor(
+        worldPt.x,
+        worldPt.y,
+        protractorRef.current,
+        cameraRef.current.scale,
+      )
+      if (part) {
+        protractorInteractionRef.current = {
+          part,
+          startWorld: { x: worldPt.x, y: worldPt.y },
+          startProtractor: { ...protractorRef.current },
+        }
+        return
+      }
+    }
+
+    // 2. Check Ruler overlay interaction (unless snapping pen/highlighter onto ruler edge!)
+    if (showRulerRef.current) {
+      if (tool === 'pen' || tool === 'highlighter') {
+        const edgeSnap = detectRulerEdgeSnap(
+          worldPt.x,
+          worldPt.y,
+          rulerRef.current,
+          cameraRef.current.scale,
+        )
+        if (edgeSnap) {
+          snappedRulerEdgeRef.current = edgeSnap.edge
+          const snappedPt: StrokePoint = {
+            x: edgeSnap.x,
+            y: edgeSnap.y,
+            pressure,
+          }
+          activeStrokeRef.current =
+            tool === 'highlighter'
+              ? {
+                  id: makeStrokeId(),
+                  kind: 'highlighter',
+                  opacity: 0.35,
+                  points: [snappedPt],
+                  color,
+                  size,
+                }
+              : {
+                  id: makeStrokeId(),
+                  kind: 'pen',
+                  points: [snappedPt],
+                  color,
+                  size,
+                }
+          redraw()
+          return
+        }
+      }
+
+      const rPart = hitTestRuler(
+        worldPt.x,
+        worldPt.y,
+        rulerRef.current,
+        cameraRef.current.scale,
+      )
+      if (rPart) {
+        const startAngleOffset =
+          (Math.atan2(
+            worldPt.y - rulerRef.current.y,
+            worldPt.x - rulerRef.current.x,
+          ) *
+            180) /
+            Math.PI -
+          rulerRef.current.angleDeg
+        rulerInteractionRef.current = {
+          part: rPart,
+          startWorld: { x: worldPt.x, y: worldPt.y },
+          startRuler: { ...rulerRef.current },
+          startAngleOffset,
+        }
+        return
+      }
+    }
+
+    // 3. Selected Image handles / drag-to-move
+    if (selectedImageIdRef.current) {
+      const img = imagesRef.current.find((it) => it.id === selectedImageIdRef.current)
+      if (img && !img.locked) {
+        const bounds: WorldBounds = {
+          minX: img.x,
+          minY: img.y,
+          maxX: img.x + img.width,
+          maxY: img.y + img.height,
+        }
+        const hitHandle = hitTestResizeHandle(
+          worldPt.x,
+          worldPt.y,
+          bounds,
+          cameraRef.current.scale,
+        )
+        if (hitHandle) {
+          imageInteractionRef.current = {
+            mode: 'resize',
+            imageId: img.id,
+            handle: hitHandle,
+            startWorld: { x: worldPt.x, y: worldPt.y },
+            startRect: { x: img.x, y: img.y, width: img.width, height: img.height },
+            moved: false,
+          }
+          return
+        }
+        if (
+          tool === 'lasso' &&
+          worldPt.x >= bounds.minX &&
+          worldPt.x <= bounds.maxX &&
+          worldPt.y >= bounds.minY &&
+          worldPt.y <= bounds.maxY
+        ) {
+          imageInteractionRef.current = {
+            mode: 'move',
+            imageId: img.id,
+            startWorld: { x: worldPt.x, y: worldPt.y },
+            startRect: { x: img.x, y: img.y, width: img.width, height: img.height },
+            moved: false,
+          }
+          return
+        }
+      }
+      // Clicked outside selected image -> deselect it (unless annotating over it with pen/highlighter)
+      if (tool === 'lasso' || tool === 'shape') {
+        selectedImageIdRef.current = null
+        setSelectedImageUi(null)
+      }
+    }
+
+    // 4. Selected Strokes handles / drag-to-move
     if (selectedIdsRef.current.size > 0 && (tool === 'lasso' || tool === 'shape')) {
       const selectedStrokes = strokesRef.current.filter(
         (s) => s.id && selectedIdsRef.current.has(s.id),
       )
-      const bounds = computeStrokesBounds(selectedStrokes)
-
+      const bounds = computeContentBounds(selectedStrokes)
       if (bounds) {
         const hitHandle = hitTestResizeHandle(
           worldPt.x,
@@ -1533,7 +2214,9 @@ export const WhiteboardCanvas = forwardRef<
 
     if (tool === 'lasso') {
       selectedIdsRef.current.clear()
+      selectedImageIdRef.current = null
       setSelectionUi(null)
+      setSelectedImageUi(null)
       lassoPathRef.current = [{ x: worldPt.x, y: worldPt.y }]
       redraw()
       return
@@ -1541,7 +2224,9 @@ export const WhiteboardCanvas = forwardRef<
 
     if (tool === 'shape') {
       selectedIdsRef.current.clear()
+      selectedImageIdRef.current = null
       setSelectionUi(null)
+      setSelectedImageUi(null)
       activeStrokeRef.current = {
         id: makeStrokeId(),
         kind: 'shape',
@@ -1632,8 +2317,84 @@ export const WhiteboardCanvas = forwardRef<
       event.pointerType === 'pen' && event.pressure > 0 ? event.pressure : 0.5
     const worldPt = screenToWorld(screenPos.x, screenPos.y, pressure)
 
+    // Protractor drag / rotate / resize / measure arm
+    if (protractorInteractionRef.current) {
+      const inter = protractorInteractionRef.current
+      const start = inter.startProtractor
+      if (inter.part === 'body') {
+        protractorRef.current = {
+          ...start,
+          x: start.x + (worldPt.x - inter.startWorld.x),
+          y: start.y + (worldPt.y - inter.startWorld.y),
+        }
+      } else if (inter.part === 'rotate') {
+        const rawDeg =
+          (Math.atan2(worldPt.y - start.y, worldPt.x - start.x) * 180) / Math.PI
+        protractorRef.current = {
+          ...protractorRef.current,
+          rotationDeg: snapRulerAngleDeg(rawDeg, 2),
+        }
+      } else if (inter.part === 'resize') {
+        const dist = Math.hypot(worldPt.x - start.x, worldPt.y - start.y)
+        protractorRef.current = {
+          ...protractorRef.current,
+          radius: clamp(dist, 75, 280),
+        }
+      } else if (inter.part === 'arm') {
+        const pointerDeg =
+          (Math.atan2(worldPt.y - start.y, worldPt.x - start.x) * 180) / Math.PI
+        let rel = normalizeAngleDeg(protractorRef.current.rotationDeg - pointerDeg)
+        if (protractorRef.current.mode === '180' && rel > 180) {
+          rel = rel > 270 ? 0 : 180
+        }
+        const snapped = Math.round(rel * 2) / 2
+        protractorRef.current = {
+          ...protractorRef.current,
+          measureAngleDeg: snapped,
+        }
+        setProtractorUi({
+          mode: protractorRef.current.mode,
+          measureAngleDeg: snapped,
+        })
+      }
+      redraw()
+      return
+    }
+
+    // Ruler drag / rotate
+    if (rulerInteractionRef.current) {
+      const inter = rulerInteractionRef.current
+      if (inter.part === 'body') {
+        rulerRef.current = {
+          ...inter.startRuler,
+          x: inter.startRuler.x + (worldPt.x - inter.startWorld.x),
+          y: inter.startRuler.y + (worldPt.y - inter.startWorld.y),
+        }
+      } else {
+        const rawAngle =
+          (Math.atan2(
+            worldPt.y - inter.startRuler.y,
+            worldPt.x - inter.startRuler.x,
+          ) *
+            180) /
+            Math.PI -
+          inter.startAngleOffset
+        rulerRef.current = {
+          ...inter.startRuler,
+          angleDeg: snapRulerAngleDeg(rawAngle),
+        }
+      }
+      redraw()
+      return
+    }
+
+    if (imageInteractionRef.current) {
+      applyImageInteraction(worldPt.x, worldPt.y)
+      return
+    }
+
     if (resizeSessionRef.current) {
-      applyResize(worldPt.x, worldPt.y)
+      applyStrokeResize(worldPt.x, worldPt.y)
       return
     }
 
@@ -1680,6 +2441,23 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
+    // If snapped to ruler edge, project smoothly onto that straight edge!
+    if (snappedRulerEdgeRef.current && showRulerRef.current) {
+      const projected = projectOntoRulerEdge(
+        worldPt.x,
+        worldPt.y,
+        rulerRef.current,
+        snappedRulerEdgeRef.current,
+      )
+      activeStrokeRef.current.points.push({
+        x: projected.x,
+        y: projected.y,
+        pressure,
+      })
+      redraw()
+      return
+    }
+
     activeStrokeRef.current.points.push(worldPt)
     redraw()
   }
@@ -1707,6 +2485,25 @@ export const WhiteboardCanvas = forwardRef<
 
     if (drawPointerIdRef.current !== event.pointerId) return
     drawPointerIdRef.current = null
+
+    if (protractorInteractionRef.current) {
+      protractorInteractionRef.current = null
+      return
+    }
+
+    if (rulerInteractionRef.current) {
+      rulerInteractionRef.current = null
+      return
+    }
+
+    if (imageInteractionRef.current) {
+      const moved = imageInteractionRef.current.moved
+      imageInteractionRef.current = null
+      if (moved) {
+        emitImages()
+      }
+      return
+    }
 
     if (resizeSessionRef.current) {
       const session = resizeSessionRef.current
@@ -1751,7 +2548,6 @@ export const WhiteboardCanvas = forwardRef<
       const polygon = lassoPathRef.current
       lassoPathRef.current = []
 
-      // Measure total path length: if tiny (< 14px), treat as direct click-to-select a shape!
       let pathLen = 0
       for (let i = 1; i < polygon.length; i += 1) {
         pathLen += Math.hypot(
@@ -1761,10 +2557,12 @@ export const WhiteboardCanvas = forwardRef<
       }
 
       const nextSelected = new Set<string>()
+      let pickedImageId: string | null = null
+
       if (pathLen < 14 / cameraRef.current.scale) {
         const tap = polygon[0]
         const hitRadius = 16 / cameraRef.current.scale
-        // Check shapes from top-most to bottom-most first, then any stroke
+        // 1. Check shapes first
         for (let i = strokesRef.current.length - 1; i >= 0; i -= 1) {
           const s = strokesRef.current[i]
           if (s.kind === 'shape' && s.id && strokeHitTest(s, tap.x, tap.y, hitRadius)) {
@@ -1772,7 +2570,23 @@ export const WhiteboardCanvas = forwardRef<
             break
           }
         }
+        // 2. Check images if no shape was hit
         if (nextSelected.size === 0) {
+          for (let i = imagesRef.current.length - 1; i >= 0; i -= 1) {
+            const img = imagesRef.current[i]
+            if (
+              tap.x >= img.x &&
+              tap.x <= img.x + img.width &&
+              tap.y >= img.y &&
+              tap.y <= img.y + img.height
+            ) {
+              pickedImageId = img.id
+              break
+            }
+          }
+        }
+        // 3. Fallback: check any stroke
+        if (nextSelected.size === 0 && !pickedImageId) {
           for (let i = strokesRef.current.length - 1; i >= 0; i -= 1) {
             const s = strokesRef.current[i]
             if (s.id && strokeHitTest(s, tap.x, tap.y, hitRadius)) {
@@ -1790,16 +2604,18 @@ export const WhiteboardCanvas = forwardRef<
       }
 
       selectedIdsRef.current = nextSelected
+      selectedImageIdRef.current = pickedImageId
       redraw()
       syncSelectionUi()
       return
     }
 
+    snappedRulerEdgeRef.current = null
+
     if (activeStrokeRef.current) {
       const finished = activeStrokeRef.current
       activeStrokeRef.current = null
 
-      // Ignore accidental zero-size shape clicks
       if (finished.kind === 'shape' && finished.points.length >= 2) {
         const p1 = finished.points[0]
         const p2 = finished.points[1]
@@ -1813,8 +2629,8 @@ export const WhiteboardCanvas = forwardRef<
       redoStackRef.current = []
       strokesRef.current = [...strokesRef.current, finished]
 
-      // Auto-select shape right after drawing so user can immediately move or resize it!
       if (finished.kind === 'shape' && finished.id) {
+        selectedImageIdRef.current = null
         selectedIdsRef.current = new Set([finished.id])
         syncSelectionUi()
       }
@@ -1833,14 +2649,23 @@ export const WhiteboardCanvas = forwardRef<
         ? 'cursor-default'
         : 'cursor-crosshair'
 
-  const toolbarTop = selectionUi
-    ? Math.max(8, selectionUi.screenTop - 48)
-    : 0
+  const toolbarTop = selectionUi ? Math.max(8, selectionUi.screenTop - 48) : 0
   const toolbarLeft = selectionUi
     ? clamp(
         selectionUi.screenLeft + selectionUi.screenWidth / 2,
         180,
         Math.max(180, dimensionsRef.current.width - 180),
+      )
+    : 0
+
+  const imgBarTop = selectedImageUi
+    ? Math.max(8, selectedImageUi.screenTop - 48)
+    : 0
+  const imgBarLeft = selectedImageUi
+    ? clamp(
+        selectedImageUi.screenLeft + selectedImageUi.screenWidth / 2,
+        160,
+        Math.max(160, dimensionsRef.current.width - 160),
       )
     : 0
 
@@ -1861,7 +2686,7 @@ export const WhiteboardCanvas = forwardRef<
         className={`block h-full w-full touch-none select-none ${cursorClass}`}
       />
 
-      {/* Mini-barre flottante au-dessus de la sélection (Forme ou Lasso) */}
+      {/* Mini-barre flottante au-dessus d'une sélection de traits / forme */}
       {selectionUi && (
         <div
           style={{
@@ -1935,6 +2760,103 @@ export const WhiteboardCanvas = forwardRef<
               </button>
             </>
           )}
+        </div>
+      )}
+
+      {/* Mini-barre flottante au-dessus d'une photo sélectionnée */}
+      {selectedImageUi && (
+        <div
+          style={{
+            top: `${imgBarTop}px`,
+            left: `${imgBarLeft}px`,
+          }}
+          className="pointer-events-auto absolute z-20 flex -translate-x-1/2 items-center gap-1 rounded-xl border border-emerald-400/35 bg-[#0E1420]/95 px-2 py-1.5 shadow-xl backdrop-blur-md"
+        >
+          <button
+            type="button"
+            title={
+              selectedImageUi.locked
+                ? 'Déverrouiller l’image'
+                : 'Verrouiller l’image pour annoter dessus sans la bouger'
+            }
+            onClick={handleToggleLockImage}
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+              selectedImageUi.locked
+                ? 'bg-amber-400/20 text-amber-200'
+                : 'text-slate-200 hover:bg-white/10'
+            }`}
+          >
+            {selectedImageUi.locked ? (
+              <>
+                <Lock className="h-3.5 w-3.5" />
+                <span>Verrouillée</span>
+              </>
+            ) : (
+              <>
+                <Unlock className="h-3.5 w-3.5" />
+                <span>Verrouiller</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            title="Dupliquer l'image"
+            onClick={handleDuplicateImage}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/10"
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            title="Supprimer l'image"
+            onClick={handleDeleteImage}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/15"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+
+          {onAnalyzeImageRegion && (
+            <>
+              <span className="mx-0.5 h-4 w-px bg-white/15" />
+              <button
+                type="button"
+                title="Analyser cette image et vos annotations avec le Mentor"
+                onClick={handleAnalyzeSelectedImage}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/25"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Analyser</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Contrôles discrets du Rapporteur (bas gauche quand actif) */}
+      {showProtractor && (
+        <div className="pointer-events-auto absolute bottom-3 left-3 z-20 flex items-center gap-2 rounded-xl border border-sky-400/35 bg-[#0E1420]/92 px-2.5 py-1.5 text-xs text-slate-200 shadow-lg backdrop-blur-md">
+          <span className="font-mono font-semibold text-amber-300">
+            θ = {protractorUi.measureAngleDeg.toFixed(1)}°
+          </span>
+          <span className="h-3.5 w-px bg-white/15" />
+          <button
+            type="button"
+            onClick={handleToggleProtractorMode}
+            className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[11px] text-sky-300 hover:bg-sky-500/15"
+          >
+            {protractorUi.mode === '180' ? '180° → 360°' : '360° → 180°'}
+          </button>
+          <button
+            type="button"
+            onClick={handleMarkProtractorAngle}
+            title="Graver cet angle en traits vectoriels sur la feuille"
+            className="inline-flex items-center gap-1 rounded-lg bg-amber-400/20 px-2 py-0.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-400/30"
+          >
+            <Stamp className="h-3 w-3" />
+            <span>Marquer</span>
+          </button>
         </div>
       )}
 
