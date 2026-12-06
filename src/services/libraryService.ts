@@ -1,0 +1,328 @@
+import type {
+  DemonstrationChallenge,
+  ExplorationSession,
+  SavedLibraryItem,
+  ScienceDomainId,
+  SessionMessage,
+} from '../engine/sessionTypes'
+
+const LIBRARY_STORAGE_KEY = 'tafakkur_library_v1'
+
+const VALID_DOMAINS = new Set<string>([
+  'energetique',
+  'electricite',
+  'fluides',
+  'cosmologie',
+  'biologie',
+  'maths',
+  'libre',
+])
+
+export interface LibraryBackupPayload {
+  version: 1
+  exportedAt: string
+  items: SavedLibraryItem[]
+}
+
+export interface LibraryImportResult {
+  ok: boolean
+  added: number
+  updated: number
+  total: number
+  items?: SavedLibraryItem[]
+  error?: string
+}
+
+function sortByNewest(items: SavedLibraryItem[]): SavedLibraryItem[] {
+  return [...items].sort((a, b) => {
+    const timeA = Date.parse(a.savedAt || a.createdAt) || 0
+    const timeB = Date.parse(b.savedAt || b.createdAt) || 0
+    return timeB - timeA
+  })
+}
+
+function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
+  if (!raw || typeof raw !== 'object') return null
+  const record = raw as Record<string, unknown>
+
+  if (
+    typeof record.id !== 'string' ||
+    !record.id.trim() ||
+    typeof record.title !== 'string' ||
+    !record.title.trim() ||
+    typeof record.phenomenonMarkdown !== 'string'
+  ) {
+    return null
+  }
+
+  const rawChallenge = record.challenge as Record<string, unknown> | undefined
+  if (!rawChallenge || typeof rawChallenge !== 'object') {
+    return null
+  }
+
+  const challenge: DemonstrationChallenge = {
+    title:
+      typeof rawChallenge.title === 'string' && rawChallenge.title.trim()
+        ? rawChallenge.title.trim()
+        : 'Défi de démonstration',
+    statementMarkdown:
+      typeof rawChallenge.statementMarkdown === 'string'
+        ? rawChallenge.statementMarkdown
+        : '',
+    hintMarkdown:
+      typeof rawChallenge.hintMarkdown === 'string'
+        ? rawChallenge.hintMarkdown
+        : '',
+    fullSolutionMarkdown:
+      typeof rawChallenge.fullSolutionMarkdown === 'string'
+        ? rawChallenge.fullSolutionMarkdown
+        : '',
+    toolsNeeded: Array.isArray(rawChallenge.toolsNeeded)
+      ? rawChallenge.toolsNeeded.filter(
+          (item): item is string => typeof item === 'string' && item.trim().length > 0,
+        )
+      : [],
+  }
+
+  const messages: SessionMessage[] = Array.isArray(record.messages)
+    ? record.messages
+        .filter(
+          (entry): entry is SessionMessage =>
+            Boolean(entry) &&
+            typeof entry === 'object' &&
+            ((entry as Record<string, unknown>).role === 'user' ||
+              (entry as Record<string, unknown>).role === 'model') &&
+            typeof (entry as Record<string, unknown>).text === 'string',
+        )
+        .map((entry) => ({
+          role: entry.role,
+          text: entry.text,
+        }))
+    : []
+
+  const domain: ScienceDomainId | 'libre' =
+    typeof record.domain === 'string' && VALID_DOMAINS.has(record.domain)
+      ? (record.domain as ScienceDomainId | 'libre')
+      : 'libre'
+
+  const nowIso = new Date().toISOString()
+
+  return {
+    id: record.id.trim(),
+    createdAt:
+      typeof record.createdAt === 'string' && record.createdAt.trim()
+        ? record.createdAt
+        : nowIso,
+    savedAt:
+      typeof record.savedAt === 'string' && record.savedAt.trim()
+        ? record.savedAt
+        : typeof record.createdAt === 'string' && record.createdAt.trim()
+          ? record.createdAt
+          : nowIso,
+    domain,
+    title: record.title.trim(),
+    phenomenonMarkdown: record.phenomenonMarkdown,
+    contemplationMarkdown:
+      typeof record.contemplationMarkdown === 'string'
+        ? record.contemplationMarkdown
+        : '',
+    challenge,
+    messages,
+    modelUsed:
+      typeof record.modelUsed === 'string' && record.modelUsed.trim()
+        ? record.modelUsed.trim()
+        : undefined,
+    personalNotes:
+      typeof record.personalNotes === 'string' ? record.personalNotes : undefined,
+  }
+}
+
+function writeLibraryItems(items: SavedLibraryItem[]): SavedLibraryItem[] {
+  const sorted = sortByNewest(items)
+  try {
+    window.localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(sorted))
+  } catch {
+    // Ignore storage quota / private-mode errors
+  }
+  return sorted
+}
+
+export function getLibraryItems(): SavedLibraryItem[] {
+  try {
+    const raw = window.localStorage.getItem(LIBRARY_STORAGE_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+
+    const validItems: SavedLibraryItem[] = []
+    for (const entry of parsed) {
+      const normalized = normalizeLibraryItem(entry)
+      if (normalized) {
+        validItems.push(normalized)
+      }
+    }
+    return sortByNewest(validItems)
+  } catch {
+    return []
+  }
+}
+
+export function saveSessionToLibrary(
+  session: ExplorationSession,
+  personalNotes?: string,
+): SavedLibraryItem[] {
+  const existing = getLibraryItems()
+  const existingItem = existing.find((item) => item.id === session.id)
+  const rest = existing.filter((item) => item.id !== session.id)
+
+  const savedItem: SavedLibraryItem = {
+    ...session,
+    savedAt: new Date().toISOString(),
+    personalNotes:
+      personalNotes !== undefined ? personalNotes : existingItem?.personalNotes,
+  }
+
+  return writeLibraryItems([savedItem, ...rest])
+}
+
+export function updateItemNotes(
+  id: string,
+  personalNotes: string,
+): SavedLibraryItem[] {
+  const existing = getLibraryItems()
+  const next = existing.map((item) =>
+    item.id === id ? { ...item, personalNotes } : item,
+  )
+  return writeLibraryItems(next)
+}
+
+export function deleteLibraryItem(id: string): SavedLibraryItem[] {
+  const existing = getLibraryItems()
+  const next = existing.filter((item) => item.id !== id)
+  return writeLibraryItems(next)
+}
+
+export function isSessionSaved(id: string): boolean {
+  return getLibraryItems().some((item) => item.id === id)
+}
+
+export function exportLibraryToJson(): void {
+  const items = getLibraryItems()
+  const now = new Date()
+  const payload: LibraryBackupPayload = {
+    version: 1,
+    exportedAt: now.toISOString(),
+    items,
+  }
+
+  const yyyy = now.getFullYear()
+  const mm = String(now.getMonth() + 1).padStart(2, '0')
+  const dd = String(now.getDate()).padStart(2, '0')
+  const fileName = `tafakkur-lab-backup-${yyyy}-${mm}-${dd}.json`
+
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+
+  const link = document.createElement('a')
+  link.href = url
+  link.download = fileName
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export function importLibraryFromJson(jsonText: string): LibraryImportResult {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(jsonText)
+  } catch {
+    return {
+      ok: false,
+      added: 0,
+      updated: 0,
+      total: 0,
+      error: 'Le fichier sélectionné ne contient pas un JSON valide.',
+    }
+  }
+
+  let rawItems: unknown[] | null = null
+
+  if (Array.isArray(parsed)) {
+    rawItems = parsed
+  } else if (
+    parsed &&
+    typeof parsed === 'object' &&
+    Array.isArray((parsed as Record<string, unknown>).items)
+  ) {
+    rawItems = (parsed as Record<string, unknown>).items as unknown[]
+  }
+
+  if (!rawItems) {
+    return {
+      ok: false,
+      added: 0,
+      updated: 0,
+      total: 0,
+      error:
+        'Format de sauvegarde non reconnu (tableau "items" manquant dans le JSON).',
+    }
+  }
+
+  const validIncoming: SavedLibraryItem[] = []
+  for (const entry of rawItems) {
+    const normalized = normalizeLibraryItem(entry)
+    if (normalized) {
+      validIncoming.push(normalized)
+    }
+  }
+
+  if (rawItems.length > 0 && validIncoming.length === 0) {
+    return {
+      ok: false,
+      added: 0,
+      updated: 0,
+      total: 0,
+      error: 'Aucune fiche Tafakkur Lab valide n’a été trouvée dans ce fichier.',
+    }
+  }
+
+  const currentItems = getLibraryItems()
+  const mergedMap = new Map<string, SavedLibraryItem>()
+  for (const item of currentItems) {
+    mergedMap.set(item.id, item)
+  }
+
+  let added = 0
+  let updated = 0
+
+  for (const incoming of validIncoming) {
+    const previous = mergedMap.get(incoming.id)
+    if (previous) {
+      mergedMap.set(incoming.id, {
+        ...incoming,
+        personalNotes:
+          incoming.personalNotes !== undefined
+            ? incoming.personalNotes
+            : previous.personalNotes,
+      })
+      updated += 1
+    } else {
+      mergedMap.set(incoming.id, incoming)
+      added += 1
+    }
+  }
+
+  const mergedItems = writeLibraryItems(Array.from(mergedMap.values()))
+
+  return {
+    ok: true,
+    added,
+    updated,
+    total: mergedItems.length,
+    items: mergedItems,
+  }
+}

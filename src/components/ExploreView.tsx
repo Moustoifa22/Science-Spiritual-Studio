@@ -1,0 +1,755 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  BookmarkCheck,
+  BookmarkPlus,
+  BookMarked,
+  Compass,
+  Eye,
+  EyeOff,
+  FlaskConical,
+  Lightbulb,
+  Loader2,
+  MessageSquare,
+  PenTool,
+  Send,
+  Settings,
+  Shuffle,
+  Sparkles,
+  Wrench,
+} from 'lucide-react'
+import { MENTOR_SYSTEM_PROMPT } from '../data/mentorPrompt'
+import {
+  getDomainMeta,
+  SCIENCE_DOMAINS,
+  STARTER_TOPICS,
+} from '../data/scienceTopics'
+import type {
+  ExplorationSession,
+  ScienceDomainId,
+  ScienceTopic,
+  SessionMessage,
+} from '../engine/sessionTypes'
+import {
+  callGeminiChat,
+  generateExplorationSession,
+} from '../services/geminiService'
+import {
+  isSessionSaved,
+  saveSessionToLibrary,
+} from '../services/libraryService'
+import { MathMarkdown } from './MathMarkdown'
+
+export interface ExploreViewProps {
+  activeSession: ExplorationSession | null
+  onSessionChange: (session: ExplorationSession | null) => void
+  hasApiKey: boolean
+  onOpenSettings: () => void
+  onOpenInAtelier: (session: ExplorationSession) => void
+  onLibraryChanged?: () => void
+}
+
+const QUICK_MENTOR_PROMPTS = [
+  'Donne une analogie concrète',
+  'Explique cette formule étape par étape',
+  "Quel lien avec l'énergétique ?",
+] as const
+
+const SURPRISE_SEEDS: readonly { domain: ScienceDomainId; label: string }[] = [
+  { domain: 'energetique', label: 'thermodynamique, chaleur ou rendement énergétique' },
+  { domain: 'electricite', label: 'électricité, magnétisme ou ondes' },
+  { domain: 'fluides', label: 'mécanique des fluides dans la nature ou l’ingénierie' },
+  { domain: 'cosmologie', label: 'astrophysique, optique ou rayonnement cosmique' },
+  { domain: 'biologie', label: 'biomimétisme ou physique du vivant' },
+  { domain: 'maths', label: 'mathématiques appliquées et optimisation dans la nature' },
+]
+
+function buildSessionChatSystemInstruction(session: ExplorationSession): string {
+  return `${MENTOR_SYSTEM_PROMPT}
+
+Contexte de la session d'exploration en cours :
+- Titre : ${session.title}
+- Synthèse scientifique présentée à l'utilisateur :
+${session.phenomenonMarkdown}
+
+- Contemplation présentée :
+${session.contemplationMarkdown}
+
+- Défi de démonstration actif (${session.challenge.title}) :
+${session.challenge.statementMarkdown}
+
+Règle pour cette discussion socratique :
+Réponds directement à la question de l'utilisateur en t'appuyant sur ce contexte. Si la question concerne le défi, guide-le pas à pas avec une question ou un indice intermédiaire avant de donner la réponse finale (sauf s'il demande explicitement la solution complète).`
+}
+
+export function ExploreView({
+  activeSession,
+  onSessionChange,
+  hasApiKey,
+  onOpenSettings,
+  onOpenInAtelier,
+  onLibraryChanged,
+}: ExploreViewProps) {
+  const [customPrompt, setCustomPrompt] = useState('')
+  const [selectedDomain, setSelectedDomain] = useState<ScienceDomainId | 'all'>('all')
+  const [isGenerating, setIsGenerating] = useState(false)
+  const [generatingLabel, setGeneratingLabel] = useState<string | null>(null)
+  const [generationError, setGenerationError] = useState<string | null>(null)
+
+  // Session UI toggles
+  const [showHint, setShowHint] = useState(false)
+  const [showSolution, setShowSolution] = useState(false)
+  const [isSaved, setIsSaved] = useState(false)
+  const [savedMessageCount, setSavedMessageCount] = useState(0)
+
+  // Socratic chat state
+  const [chatInput, setChatInput] = useState('')
+  const [isSendingChat, setIsSendingChat] = useState(false)
+  const [chatError, setChatError] = useState<string | null>(null)
+  const chatEndRef = useRef<HTMLDivElement | null>(null)
+
+  // Reset progressive reveals and check saved state when switching sessions
+  useEffect(() => {
+    setShowHint(false)
+    setShowSolution(false)
+    setChatInput('')
+    setChatError(null)
+    if (activeSession) {
+      const alreadySaved = isSessionSaved(activeSession.id)
+      setIsSaved(alreadySaved)
+      setSavedMessageCount(alreadySaved ? activeSession.messages.length : 0)
+    } else {
+      setIsSaved(false)
+      setSavedMessageCount(0)
+    }
+  }, [activeSession?.id])
+
+  const handleSaveToLibrary = () => {
+    if (!activeSession) return
+    saveSessionToLibrary(activeSession)
+    setIsSaved(true)
+    setSavedMessageCount(activeSession.messages.length)
+    onLibraryChanged?.()
+  }
+
+  const filteredTopics =
+    selectedDomain === 'all'
+      ? STARTER_TOPICS
+      : STARTER_TOPICS.filter((topic) => topic.domain === selectedDomain)
+
+  const launchExploration = async (
+    topicPrompt: string,
+    domain: ScienceDomainId | 'libre',
+    displayLabel: string,
+  ) => {
+    setGenerationError(null)
+    setIsGenerating(true)
+    setGeneratingLabel(displayLabel)
+    try {
+      const result = await generateExplorationSession({
+        topicPrompt,
+        domain,
+      })
+
+      if (!result.ok || !result.session) {
+        setGenerationError(result.error || 'Impossible de générer cette session.')
+        return
+      }
+
+      onSessionChange(result.session)
+      setCustomPrompt('')
+    } finally {
+      setIsGenerating(false)
+      setGeneratingLabel(null)
+    }
+  }
+
+  const handleCustomSubmit = (event: React.FormEvent) => {
+    event.preventDefault()
+    const trimmed = customPrompt.trim()
+    if (!trimmed || isGenerating) return
+    const domain: ScienceDomainId | 'libre' =
+      selectedDomain === 'all' ? 'libre' : selectedDomain
+    void launchExploration(trimmed, domain, trimmed)
+  }
+
+  const handleTopicClick = (topic: ScienceTopic) => {
+    if (isGenerating) return
+    void launchExploration(topic.promptSeed, topic.domain, topic.title)
+  }
+
+  const handleSurpriseTopic = () => {
+    if (isGenerating) return
+    const pool =
+      selectedDomain === 'all'
+        ? SURPRISE_SEEDS
+        : SURPRISE_SEEDS.filter((item) => item.domain === selectedDomain)
+    const picked = pool[Math.floor(Math.random() * pool.length)] ?? SURPRISE_SEEDS[0]
+
+    const prompt = `Choisis toi-même un phénomène naturel ou d'ingénierie surprenant, rigoureux et peu banal en ${picked.label}. Construis une exploration scientifique et contemplative originale avec une vraie démonstration niveau ingénieur.`
+    void launchExploration(prompt, picked.domain, 'Sujet surprise choisi par le Mentor…')
+  }
+
+  const handleSendChat = async (textToSend?: string) => {
+    if (!activeSession || isSendingChat) return
+    const messageText = (textToSend ?? chatInput).trim()
+    if (!messageText) return
+
+    setChatError(null)
+    const userMessage: SessionMessage = { role: 'user', text: messageText }
+    const nextHistory: SessionMessage[] = [...activeSession.messages, userMessage]
+
+    onSessionChange({
+      ...activeSession,
+      messages: nextHistory,
+    })
+
+    if (!textToSend) {
+      setChatInput('')
+    }
+
+    setIsSendingChat(true)
+    try {
+      const response = await callGeminiChat({
+        history: nextHistory,
+        systemInstruction: buildSessionChatSystemInstruction(activeSession),
+        maxOutputTokens: 1600,
+        timeoutMs: 25000,
+      })
+
+      if (!response.ok || !response.text) {
+        setChatError(response.error || 'Le Mentor n’a pas pu répondre.')
+        return
+      }
+
+      onSessionChange({
+        ...activeSession,
+        modelUsed: response.modelUsed ?? activeSession.modelUsed,
+        messages: [...nextHistory, { role: 'model', text: response.text }],
+      })
+
+      window.setTimeout(() => {
+        chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      }, 60)
+    } finally {
+      setIsSendingChat(false)
+    }
+  }
+
+  const handleChatKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      void handleSendChat()
+    }
+  }
+
+  // =========================================================================
+  // VUE SESSION ACTIVE
+  // =========================================================================
+  if (activeSession) {
+    const domainMeta = getDomainMeta(activeSession.domain)
+
+    return (
+      <div className="mx-auto max-w-4xl space-y-6">
+        {/* En-tête session */}
+        <header className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => onSessionChange(null)}
+              className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#131A26] px-3.5 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-white/20 hover:text-slate-100"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Nouveaux sujets
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium ${domainMeta.badgeClass}`}
+              >
+                {domainMeta.label}
+              </span>
+              {activeSession.modelUsed && (
+                <span className="rounded-full border border-white/10 bg-[#131A26] px-2.5 py-1 font-mono text-[11px] text-slate-400">
+                  {activeSession.modelUsed}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-100 md:text-3xl">
+              {activeSession.title}
+            </h1>
+
+            <button
+              type="button"
+              onClick={handleSaveToLibrary}
+              className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+                isSaved && activeSession.messages.length === savedMessageCount
+                  ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-emerald-400/30 bg-[#131A26] text-emerald-300 hover:border-emerald-400/50 hover:bg-emerald-500/10'
+              }`}
+            >
+              {isSaved && activeSession.messages.length === savedMessageCount ? (
+                <>
+                  <BookmarkCheck className="h-4 w-4" />
+                  Enregistré ✓
+                </>
+              ) : isSaved ? (
+                <>
+                  <BookmarkPlus className="h-4 w-4" />
+                  Mettre à jour la fiche
+                </>
+              ) : (
+                <>
+                  <BookmarkPlus className="h-4 w-4" />
+                  Enregistrer dans la Bibliothèque
+                </>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Carte 1 — Phénomène, Lois & Exemples */}
+        <section className="rounded-2xl border border-white/10 bg-[#131A26] p-5 sm:p-6 md:p-7">
+          <div className="mb-4 flex items-center gap-2.5 border-b border-white/10 pb-3.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-sky-400/20 bg-sky-400/10 text-sky-300">
+              <FlaskConical className="h-4 w-4" />
+            </div>
+            <div>
+              <p className="text-[11px] font-medium tracking-wider text-sky-300 uppercase">
+                Approche scientifique
+              </p>
+              <h2 className="text-base font-semibold text-slate-100">
+                Phénomène, Lois &amp; Exemples
+              </h2>
+            </div>
+          </div>
+
+          <MathMarkdown content={activeSession.phenomenonMarkdown} />
+        </section>
+
+        {/* Carte 2 — Contemplation (Tafakkur) */}
+        <section className="rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-[#131A26] via-[#131D27] to-[#171C24] p-5 sm:p-6 md:p-7">
+          <div className="mb-4 flex items-center gap-2.5 border-b border-emerald-400/15 pb-3.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-amber-300">
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <div>
+              <p className="text-[11px] font-medium tracking-wider text-amber-300 uppercase">
+                Tafakkur
+              </p>
+              <h2 className="text-base font-semibold text-slate-100">
+                Contemplation &amp; Ordre de la Création
+              </h2>
+            </div>
+          </div>
+
+          <MathMarkdown content={activeSession.contemplationMarkdown} />
+        </section>
+
+        {/* Carte 3 — Défi de Démonstration */}
+        <section className="rounded-2xl border border-amber-400/20 bg-[#131A26] p-5 sm:p-6 md:p-7">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-white/10 pb-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-amber-300">
+                <BookMarked className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="text-[11px] font-medium tracking-wider text-amber-300 uppercase">
+                  Défi de démonstration
+                </p>
+                <h2 className="text-base font-semibold text-slate-100">
+                  {activeSession.challenge.title}
+                </h2>
+              </div>
+            </div>
+
+            {activeSession.challenge.toolsNeeded.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Wrench className="mr-0.5 h-3.5 w-3.5 text-slate-500" />
+                {activeSession.challenge.toolsNeeded.map((tool) => (
+                  <span
+                    key={tool}
+                    className="rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-0.5 text-xs text-slate-300"
+                  >
+                    {tool}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <MathMarkdown content={activeSession.challenge.statementMarkdown} />
+
+          {/* Boutons progressifs + pont vers l'Atelier */}
+          <div className="mt-5 flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowHint((prev) => !prev)}
+              className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400/35 hover:text-amber-200"
+            >
+              <Lightbulb className="h-3.5 w-3.5 text-amber-300" />
+              {showHint ? "Masquer l'indice" : 'Afficher un indice'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSolution((prev) => !prev)}
+              className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-400/35 hover:text-emerald-200"
+            >
+              {showSolution ? (
+                <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <Eye className="h-3.5 w-3.5 text-emerald-400" />
+              )}
+              {showSolution
+                ? 'Masquer la démonstration'
+                : 'Révéler la démonstration complète'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenInAtelier(activeSession)}
+              className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 active:scale-[0.99] sm:ml-auto"
+            >
+              <PenTool className="h-3.5 w-3.5" />
+              Résoudre dans l&apos;Atelier stylet →
+            </button>
+          </div>
+
+          {/* Indice progressif */}
+          {showHint && (
+            <div className="mt-4 rounded-xl border border-amber-400/25 bg-amber-400/5 p-4">
+              <p className="mb-2 text-xs font-semibold tracking-wide text-amber-300 uppercase">
+                Indice méthodologique
+              </p>
+              <MathMarkdown content={activeSession.challenge.hintMarkdown} />
+            </div>
+          )}
+
+          {/* Démonstration complète (masquée par défaut) */}
+          {showSolution && (
+            <div className="mt-4 rounded-xl border border-emerald-400/25 bg-[#0B0F17]/80 p-4 sm:p-5">
+              <p className="mb-2.5 text-xs font-semibold tracking-wide text-emerald-300 uppercase">
+                Démonstration complète
+              </p>
+              <MathMarkdown content={activeSession.challenge.fullSolutionMarkdown} />
+            </div>
+          )}
+        </section>
+
+        {/* Carte 4 — Discuter avec le Mentor (Socratique) */}
+        <section className="rounded-2xl border border-white/10 bg-[#131A26] p-5 sm:p-6 md:p-7">
+          <div className="mb-4 flex items-center gap-2.5 border-b border-white/10 pb-3.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-500/10 text-emerald-400">
+              <MessageSquare className="h-4 w-4" />
+            </div>
+            <div>
+              <p className="text-[11px] font-medium tracking-wider text-emerald-400 uppercase">
+                Dialogue socratique
+              </p>
+              <h2 className="text-base font-semibold text-slate-100">
+                Discuter avec le Mentor
+              </h2>
+            </div>
+          </div>
+
+          {/* Boutons rapides */}
+          <div className="mb-4 flex flex-wrap gap-2">
+            {QUICK_MENTOR_PROMPTS.map((quickPrompt) => (
+              <button
+                key={quickPrompt}
+                type="button"
+                disabled={isSendingChat}
+                onClick={() => void handleSendChat(quickPrompt)}
+                className="rounded-full border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-slate-300 transition-colors hover:border-emerald-400/35 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {quickPrompt}
+              </button>
+            ))}
+          </div>
+
+          {/* Fil de discussion */}
+          {activeSession.messages.length > 0 ? (
+            <div className="mb-4 space-y-3">
+              {activeSession.messages.map((msg, index) => {
+                const isUser = msg.role === 'user'
+                return (
+                  <div
+                    key={`${msg.role}-${index}`}
+                    className={`rounded-xl border p-4 ${
+                      isUser
+                        ? 'ml-4 border-emerald-400/20 bg-emerald-500/8 sm:ml-10'
+                        : 'mr-2 border-white/10 bg-[#0B0F17]/80 sm:mr-8'
+                    }`}
+                  >
+                    <p
+                      className={`mb-1.5 text-[11px] font-semibold tracking-wide uppercase ${
+                        isUser ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {isUser ? 'Vous' : 'Mentor Tafakkur'}
+                    </p>
+                    <MathMarkdown content={msg.text} />
+                  </div>
+                )
+              })}
+              {isSendingChat && (
+                <div className="mr-8 flex items-center gap-2.5 rounded-xl border border-white/10 bg-[#0B0F17]/80 p-4 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                  Le Mentor prépare sa réponse…
+                </div>
+              )}
+              <div ref={chatEndRef} />
+            </div>
+          ) : (
+            <p className="mb-4 rounded-xl border border-dashed border-white/10 bg-[#0B0F17]/40 p-4 text-xs leading-relaxed text-slate-400">
+              Posez une question sur une équation, proposez votre début de démonstration ou
+              utilisez un raccourci ci-dessus pour approfondir avec le Mentor.
+            </p>
+          )}
+
+          {chatError && (
+            <div className="mb-3 flex items-start gap-2.5 rounded-xl border border-rose-400/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <span>{chatError}</span>
+            </div>
+          )}
+
+          {/* Zone de saisie */}
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-end">
+            <label htmlFor="mentor-chat-input" className="sr-only">
+              Votre message au Mentor
+            </label>
+            <textarea
+              id="mentor-chat-input"
+              rows={2}
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={handleChatKeyDown}
+              disabled={isSendingChat}
+              placeholder="Posez une question ou partagez votre étape de raisonnement… (Entrée pour envoyer)"
+              className="w-full resize-none rounded-xl border border-white/10 bg-[#0B0F17] px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/60 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none disabled:opacity-60"
+            />
+            <button
+              type="button"
+              disabled={isSendingChat || !chatInput.trim()}
+              onClick={() => void handleSendChat()}
+              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-medium text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isSendingChat ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Send className="h-4 w-4" />
+              )}
+              <span>Envoyer</span>
+            </button>
+          </div>
+        </section>
+      </div>
+    )
+  }
+
+  // =========================================================================
+  // VUE D'ACCUEIL — CHOIX DE SUJET & QUESTION LIBRE
+  // =========================================================================
+  return (
+    <div className="mx-auto max-w-5xl space-y-6">
+      {/* Bandeau clé API manquante */}
+      {!hasApiKey && (
+        <div className="flex flex-col justify-between gap-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-4 sm:flex-row sm:items-center">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+            <div className="text-sm">
+              <p className="font-medium text-amber-200">
+                Clé API Gemini non configurée
+              </p>
+              <p className="text-xs text-amber-200/80">
+                Ajoutez votre clé locale dans Paramètres pour générer des sessions et
+                dialoguer avec le Mentor.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-300/30 bg-amber-400/15 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/25"
+          >
+            <Settings className="h-3.5 w-3.5" />
+            Ouvrir Paramètres
+          </button>
+        </div>
+      )}
+
+      {/* En-tête & champ de question libre */}
+      <section className="rounded-2xl border border-white/10 bg-[#131A26] p-5 sm:p-6 md:p-7">
+        <div className="mb-5 space-y-1.5">
+          <div className="inline-flex items-center gap-2 rounded-full border border-emerald-400/20 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
+            <Compass className="h-3.5 w-3.5" />
+            Mentor Scientifique &amp; Contemplatif
+          </div>
+          <h1 className="text-2xl font-semibold tracking-tight text-slate-100 md:text-3xl">
+            Explorer un phénomène
+          </h1>
+          <p className="max-w-2xl text-sm text-slate-400">
+            Partez d&apos;une question libre ou d&apos;un sujet guidé pour obtenir une
+            analyse rigoureuse, une réflexion contemplative et un défi de démonstration.
+          </p>
+        </div>
+
+        <form onSubmit={handleCustomSubmit} className="space-y-3">
+          <label htmlFor="explore-custom-prompt" className="sr-only">
+            Question ou sujet scientifique à explorer
+          </label>
+          <textarea
+            id="explore-custom-prompt"
+            rows={2}
+            value={customPrompt}
+            onChange={(e) => setCustomPrompt(e.target.value)}
+            disabled={isGenerating}
+            placeholder="Pose une question sur l'univers, une loi physique ou un phénomène à démontrer…"
+            className="w-full resize-none rounded-xl border border-white/10 bg-[#0B0F17] px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/60 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none disabled:opacity-60"
+          />
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="submit"
+              disabled={isGenerating || !customPrompt.trim()}
+              className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-emerald-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Sparkles className="h-4 w-4" />
+              Explorer avec le Mentor
+            </button>
+
+            <button
+              type="button"
+              disabled={isGenerating}
+              onClick={handleSurpriseTopic}
+              className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17] px-4 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:border-amber-400/35 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Shuffle className="h-4 w-4 text-amber-300" />
+              Sujet surprise IA
+            </button>
+          </div>
+        </form>
+
+        {/* État de chargement */}
+        {isGenerating && (
+          <div
+            role="status"
+            className="mt-5 flex items-center gap-3.5 rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-4"
+          >
+            <Loader2 className="h-5 w-5 shrink-0 animate-spin text-emerald-400" />
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-emerald-200">
+                Préparation de la session scientifique et contemplative…
+              </p>
+              {generatingLabel && (
+                <p className="truncate text-xs text-slate-400">{generatingLabel}</p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Erreur de génération */}
+        {generationError && (
+          <div
+            role="alert"
+            className="mt-5 flex items-start justify-between gap-3 rounded-xl border border-rose-400/30 bg-rose-500/10 p-4 text-sm text-rose-200"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <span>{generationError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGenerationError(null)}
+              className="shrink-0 text-xs text-rose-300 underline hover:text-rose-100"
+            >
+              Fermer
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Filtres par domaine */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Filtrer par domaine">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={selectedDomain === 'all'}
+            onClick={() => setSelectedDomain('all')}
+            className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              selectedDomain === 'all'
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                : 'border-white/10 bg-[#131A26] text-slate-400 hover:border-white/20 hover:text-slate-200'
+            }`}
+          >
+            Tous les domaines
+          </button>
+
+          {SCIENCE_DOMAINS.map((domain) => {
+            const isActive = selectedDomain === domain.id
+            return (
+              <button
+                key={domain.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => setSelectedDomain(domain.id)}
+                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  isActive
+                    ? domain.badgeClass
+                    : 'border-white/10 bg-[#131A26] text-slate-400 hover:border-white/20 hover:text-slate-200'
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${domain.dotClass}`} />
+                {domain.label}
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Grille des sujets de départ */}
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {filteredTopics.map((topic) => {
+            const domainMeta = getDomainMeta(topic.domain)
+            return (
+              <button
+                key={topic.id}
+                type="button"
+                disabled={isGenerating}
+                onClick={() => handleTopicClick(topic)}
+                className="group flex flex-col justify-between rounded-2xl border border-white/10 bg-[#131A26] p-5 text-left transition-all hover:border-emerald-400/35 hover:bg-[#162030] disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <div className="space-y-3">
+                  <span
+                    className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${domainMeta.badgeClass}`}
+                  >
+                    {domainMeta.label}
+                  </span>
+                  <h2 className="text-base font-semibold leading-snug text-slate-100 transition-colors group-hover:text-emerald-300">
+                    {topic.title}
+                  </h2>
+                  <p className="text-xs leading-relaxed text-slate-400">
+                    {topic.subtitle}
+                  </p>
+                </div>
+
+                <div className="mt-5 flex items-center gap-1.5 text-xs font-medium text-emerald-400">
+                  <span>Lancer l&apos;exploration</span>
+                  <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                </div>
+              </button>
+            )
+          })}
+        </div>
+      </section>
+    </div>
+  )
+}

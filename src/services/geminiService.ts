@@ -1,0 +1,551 @@
+import { MENTOR_SYSTEM_PROMPT, SESSION_FORMAT_INSTRUCTION } from '../data/mentorPrompt'
+import type {
+  DemonstrationChallenge,
+  ExplorationSession,
+  ScienceDomainId,
+  SessionMessage,
+} from '../engine/sessionTypes'
+
+const API_KEY_STORAGE_KEY = 'tafakkur_gemini_api_key_v1'
+const MODEL_STORAGE_KEY = 'tafakkur_gemini_model_v1'
+const DEFAULT_MODEL_SELECTION = 'auto'
+const DEFAULT_TIMEOUT_MS = 25000
+
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models'
+
+export const GEMINI_FALLBACK_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+] as const
+
+export type GeminiFallbackModel = (typeof GEMINI_FALLBACK_MODELS)[number]
+
+export interface CallGeminiParams {
+  prompt: string
+  systemInstruction?: string
+  imageBase64?: string
+  mimeType?: string
+  expectJson?: boolean
+  maxOutputTokens?: number
+  timeoutMs?: number
+}
+
+export interface CallGeminiChatParams {
+  history: SessionMessage[]
+  systemInstruction?: string
+  maxOutputTokens?: number
+  timeoutMs?: number
+}
+
+export interface GeminiCallResult {
+  ok: boolean
+  text?: string
+  modelUsed?: string
+  error?: string
+}
+
+export interface GeminiConnectionTestResult {
+  ok: boolean
+  modelUsed?: string
+  message: string
+}
+
+export interface GenerateSessionResult {
+  ok: boolean
+  session?: ExplorationSession
+  error?: string
+}
+
+export interface AnalyzeDemonstrationParams {
+  imageBase64: string
+  mimeType: string
+  challengeContext?: string
+  userNote?: string
+}
+
+const VISION_CORRECTION_SYSTEM_PROMPT = `Tu es le Mentor de Tafakkur Lab spécialisé dans la lecture et la correction bienveillante de démonstrations manuscrites (équations mathématiques, physique, thermodynamique, circuits électriques, schémas de mécanique des fluides, calculs d'ingénierie).
+
+Consignes impératives :
+- Lis attentivement toute l'image (équations manuscrites, schémas, flèches, unités, étapes intermédiaires).
+- Réponds en français clair et rigoureux, en utilisant du LaTeX propre ($...$ en inline et $$...$$ en display).
+- Ne reste jamais vague : cite les expressions exactes vues sur la feuille.
+- Structure OBLIGATOIREMENT ta réponse en exactement 4 sections courtes avec ces titres exacts :
+
+### 1. Lecture de ta feuille
+Résume brièvement et fidèlement ce que tu as déchiffré (équations, données, schéma) pour confirmer qu'il n'y a pas d'erreur de lecture.
+
+### 2. Ce qui est juste
+Valide précisément les étapes, hypothèses, lois ou formules correctes.
+
+### 3. Point à corriger
+Pointe précisément la première erreur rencontrée (signe, facteur $\\sqrt{3}$, unité, dérivée, intégrale, hypothèse oubliée) — ou félicite clairement si la démonstration est complète et exacte.
+
+### 4. Prochaine piste
+Donne une piste socratique courte pour permettre à l'utilisateur d'avancer par lui-même sans dévoiler toute la fin.`
+
+interface GeminiApiErrorBody {
+  error?: {
+    code?: number
+    message?: string
+    status?: string
+  }
+}
+
+interface GeminiApiSuccessBody {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{
+        text?: string
+      }>
+    }
+    finishReason?: string
+  }>
+  promptFeedback?: {
+    blockReason?: string
+  }
+}
+
+const FALLBACK_HTTP_STATUSES = new Set([404, 429, 503])
+
+function safeGetStorageItem(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function safeSetStorageItem(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value)
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+function safeRemoveStorageItem(key: string): void {
+  try {
+    window.localStorage.removeItem(key)
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getApiKey(): string {
+  return (safeGetStorageItem(API_KEY_STORAGE_KEY) ?? '').trim()
+}
+
+export function saveApiKey(key: string): void {
+  const cleaned = key.trim()
+  if (!cleaned) {
+    clearApiKey()
+    return
+  }
+  safeSetStorageItem(API_KEY_STORAGE_KEY, cleaned)
+}
+
+export function clearApiKey(): void {
+  safeRemoveStorageItem(API_KEY_STORAGE_KEY)
+}
+
+export function getSelectedModel(): string {
+  const saved = (safeGetStorageItem(MODEL_STORAGE_KEY) ?? '').trim()
+  return saved || DEFAULT_MODEL_SELECTION
+}
+
+export function saveSelectedModel(model: string): void {
+  const cleaned = model.trim() || DEFAULT_MODEL_SELECTION
+  safeSetStorageItem(MODEL_STORAGE_KEY, cleaned)
+}
+
+function buildModelSequence(selectedModel: string): string[] {
+  if (!selectedModel || selectedModel === 'auto') {
+    return [...GEMINI_FALLBACK_MODELS]
+  }
+  const rest = GEMINI_FALLBACK_MODELS.filter((m) => m !== selectedModel)
+  return [selectedModel, ...rest]
+}
+
+function normalizeBase64(raw: string): string {
+  const commaIndex = raw.indexOf(',')
+  if (raw.startsWith('data:') && commaIndex !== -1) {
+    return raw.slice(commaIndex + 1)
+  }
+  return raw.trim()
+}
+
+function attachCommonConfig(
+  body: Record<string, unknown>,
+  options: {
+    systemInstruction?: string
+    expectJson?: boolean
+    maxOutputTokens?: number
+  },
+): Record<string, unknown> {
+  if (options.systemInstruction?.trim()) {
+    body.system_instruction = {
+      parts: [{ text: options.systemInstruction.trim() }],
+    }
+  }
+
+  const generationConfig: Record<string, unknown> = {}
+  if (options.expectJson) {
+    generationConfig.responseMimeType = 'application/json'
+    generationConfig.temperature = 0.4
+  }
+  if (typeof options.maxOutputTokens === 'number' && options.maxOutputTokens > 0) {
+    generationConfig.maxOutputTokens = options.maxOutputTokens
+  }
+  if (Object.keys(generationConfig).length > 0) {
+    body.generationConfig = generationConfig
+  }
+
+  return body
+}
+
+function buildRequestBody(params: CallGeminiParams): Record<string, unknown> {
+  const parts: Array<Record<string, unknown>> = [{ text: params.prompt }]
+
+  if (params.imageBase64) {
+    parts.push({
+      inline_data: {
+        mime_type: params.mimeType || 'image/png',
+        data: normalizeBase64(params.imageBase64),
+      },
+    })
+  }
+
+  return attachCommonConfig(
+    {
+      contents: [
+        {
+          role: 'user',
+          parts,
+        },
+      ],
+    },
+    params,
+  )
+}
+
+function buildChatRequestBody(params: CallGeminiChatParams): Record<string, unknown> {
+  const contents = params.history
+    .filter((entry) => entry.text.trim().length > 0)
+    .map((entry) => ({
+      role: entry.role === 'model' ? 'model' : 'user',
+      parts: [{ text: entry.text }],
+    }))
+
+  return attachCommonConfig({ contents }, params)
+}
+
+async function executeGeminiRequest(
+  requestBody: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<GeminiCallResult> {
+  const apiKey = getApiKey()
+  if (!apiKey) {
+    return {
+      ok: false,
+      error: 'Aucune clé API Gemini enregistrée. Configurez-la dans Paramètres.',
+    }
+  }
+
+  const models = buildModelSequence(getSelectedModel())
+  const errors: string[] = []
+
+  for (const model of models) {
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+
+    try {
+      const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal,
+      })
+
+      window.clearTimeout(timer)
+
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`
+        try {
+          const errJson = (await response.json()) as GeminiApiErrorBody
+          if (errJson?.error?.message) {
+            detail = `${detail} — ${errJson.error.message}`
+          }
+        } catch {
+          // Non-JSON error body
+        }
+
+        errors.push(`${model}: ${detail}`)
+
+        if (FALLBACK_HTTP_STATUSES.has(response.status)) {
+          continue
+        }
+
+        return {
+          ok: false,
+          error: detail,
+        }
+      }
+
+      const data = (await response.json()) as GeminiApiSuccessBody
+      const candidateParts = data.candidates?.[0]?.content?.parts ?? []
+      const text = candidateParts
+        .map((part) => part.text ?? '')
+        .join('')
+        .trim()
+
+      if (!text) {
+        const blockReason = data.promptFeedback?.blockReason
+        const detail = blockReason
+          ? `Réponse bloquée (${blockReason})`
+          : 'Réponse vide retournée par le modèle'
+        errors.push(`${model}: ${detail}`)
+        continue
+      }
+
+      return {
+        ok: true,
+        text,
+        modelUsed: model,
+      }
+    } catch (err: unknown) {
+      window.clearTimeout(timer)
+      const isAbort = err instanceof DOMException && err.name === 'AbortError'
+      if (isAbort) {
+        errors.push(`${model}: délai dépassé (${timeoutMs} ms)`)
+        continue
+      }
+      const message = err instanceof Error ? err.message : 'Erreur réseau inconnue'
+      errors.push(`${model}: ${message}`)
+      continue
+    }
+  }
+
+  return {
+    ok: false,
+    error:
+      errors.length > 0
+        ? `Tous les modèles de la chaîne ont échoué. Dernier détail : ${errors[errors.length - 1]}`
+        : 'Impossible de joindre l’API Gemini.',
+  }
+}
+
+export async function callGemini(params: CallGeminiParams): Promise<GeminiCallResult> {
+  const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  return executeGeminiRequest(buildRequestBody(params), timeoutMs)
+}
+
+export async function callGeminiChat(
+  params: CallGeminiChatParams,
+): Promise<GeminiCallResult> {
+  if (params.history.length === 0) {
+    return {
+      ok: false,
+      error: 'Historique de conversation vide.',
+    }
+  }
+  const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  return executeGeminiRequest(buildChatRequestBody(params), timeoutMs)
+}
+
+export async function testGeminiConnection(): Promise<GeminiConnectionTestResult> {
+  const result = await callGemini({
+    prompt: 'Réponds uniquement OK',
+    maxOutputTokens: 32,
+    timeoutMs: 15000,
+  })
+
+  if (result.ok) {
+    return {
+      ok: true,
+      modelUsed: result.modelUsed,
+      message: `Connexion établie (${result.text || 'OK'})`,
+    }
+  }
+
+  return {
+    ok: false,
+    message: result.error || 'Échec du test de connexion.',
+  }
+}
+
+const SESSION_XML_TAGS = [
+  'title',
+  'phenomenon',
+  'contemplation',
+  'challenge_title',
+  'challenge_statement',
+  'challenge_hint',
+  'challenge_solution',
+  'challenge_tools',
+] as const
+
+function extractXmlTag(text: string, tagName: string): string {
+  const closedRegex = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)</${tagName}>`, 'i')
+  const closedMatch = text.match(closedRegex)
+  if (closedMatch?.[1]) {
+    return closedMatch[1].trim()
+  }
+
+  const nextTagsPattern = SESSION_XML_TAGS.join('|')
+  const unclosedRegex = new RegExp(
+    `<${tagName}\\b[^>]*>([\\s\\S]*?)(?=<(?:${nextTagsPattern})\\b|$)`,
+    'i',
+  )
+  const unclosedMatch = text.match(unclosedRegex)
+  return unclosedMatch?.[1]?.trim() ?? ''
+}
+
+function parseToolsList(rawTools: string): string[] {
+  if (!rawTools.trim()) {
+    return ['Modélisation', 'Analyse physique']
+  }
+  const separator = rawTools.includes('|') ? '|' : ','
+  const parsed = rawTools
+    .split(separator)
+    .map((item) => item.replace(/^[-*•\s]+/, '').trim())
+    .filter((item) => item.length > 0)
+
+  return parsed.length > 0 ? parsed : ['Modélisation', 'Analyse physique']
+}
+
+function createSessionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+export async function generateExplorationSession(params: {
+  topicPrompt: string
+  domain: ScienceDomainId | 'libre'
+}): Promise<GenerateSessionResult> {
+  const cleanedPrompt = params.topicPrompt.trim()
+  if (!cleanedPrompt) {
+    return {
+      ok: false,
+      error: 'Veuillez saisir un sujet ou une question à explorer.',
+    }
+  }
+
+  const result = await callGemini({
+    prompt: cleanedPrompt,
+    systemInstruction: `${MENTOR_SYSTEM_PROMPT}\n\n${SESSION_FORMAT_INSTRUCTION}`,
+    expectJson: false,
+    maxOutputTokens: 4096,
+    timeoutMs: 45000,
+  })
+
+  if (!result.ok || !result.text) {
+    return {
+      ok: false,
+      error: result.error || 'La génération de la session a échoué.',
+    }
+  }
+
+  const rawText = result.text.trim()
+  const title = extractXmlTag(rawText, 'title') || cleanedPrompt.slice(0, 80)
+  const phenomenonMarkdown = extractXmlTag(rawText, 'phenomenon')
+  const contemplationMarkdown =
+    extractXmlTag(rawText, 'contemplation') ||
+    "Prenez un instant pour contempler la cohérence mathématique et l'équilibre des lois physiques qui gouvernent ce phénomène."
+  const challengeTitle = extractXmlTag(rawText, 'challenge_title') || 'Défi de démonstration'
+  const challengeStatement = extractXmlTag(rawText, 'challenge_statement')
+  const challengeHint =
+    extractXmlTag(rawText, 'challenge_hint') ||
+    "Identifiez les grandeurs physiques en jeu, posez le bilan fondamental et vérifiez l'homogénéité des unités."
+  const challengeSolution =
+    extractXmlTag(rawText, 'challenge_solution') ||
+    'Utilisez le fil de discussion avec le Mentor ci-dessous pour dérouler la démonstration étape par étape.'
+  const toolsNeeded = parseToolsList(extractXmlTag(rawText, 'challenge_tools'))
+
+  if (!phenomenonMarkdown && !challengeStatement) {
+    console.error('[Tafakkur Lab] Réponse XML du Mentor non reconnue:', {
+      modelUsed: result.modelUsed,
+      rawText,
+    })
+    return {
+      ok: false,
+      error:
+        'La réponse du Mentor n’a pas suivi le format structuré attendu. Veuillez réessayer.',
+    }
+  }
+
+  const challenge: DemonstrationChallenge = {
+    title: challengeTitle,
+    statementMarkdown:
+      challengeStatement ||
+      'Proposez une mise en équation et une estimation d’ordre de grandeur du phénomène présenté ci-dessus.',
+    hintMarkdown: challengeHint,
+    fullSolutionMarkdown: challengeSolution,
+    toolsNeeded,
+  }
+
+  const session: ExplorationSession = {
+    id: createSessionId(),
+    createdAt: new Date().toISOString(),
+    domain: params.domain,
+    title,
+    phenomenonMarkdown:
+      phenomenonMarkdown ||
+      'Explorez le phénomène ci-dessous à partir du défi proposé et posez vos questions au Mentor.',
+    contemplationMarkdown,
+    challenge,
+    messages: [],
+    modelUsed: result.modelUsed,
+  }
+
+  return {
+    ok: true,
+    session,
+  }
+}
+
+export async function analyzeDemonstration(
+  params: AnalyzeDemonstrationParams,
+): Promise<GeminiCallResult> {
+  if (!params.imageBase64.trim()) {
+    return {
+      ok: false,
+      error: 'Aucune image ou écriture à analyser.',
+    }
+  }
+
+  const promptParts: string[] = []
+
+  if (params.challengeContext?.trim()) {
+    promptParts.push(
+      `Contexte du défi en cours :\n${params.challengeContext.trim()}`,
+    )
+  } else {
+    promptParts.push(
+      'Mode libre : analyse cette démonstration, ce calcul ou ce schéma scientifique manuscrit.',
+    )
+  }
+
+  if (params.userNote?.trim()) {
+    promptParts.push(`Précision de l'utilisateur : ${params.userNote.trim()}`)
+  }
+
+  promptParts.push(
+    'Examine attentivement la feuille jointe et réponds en suivant exactement les 4 sections demandées.',
+  )
+
+  return callGemini({
+    prompt: promptParts.join('\n\n'),
+    systemInstruction: VISION_CORRECTION_SYSTEM_PROMPT,
+    imageBase64: params.imageBase64,
+    mimeType: params.mimeType || 'image/png',
+    maxOutputTokens: 2048,
+    timeoutMs: 45000,
+  })
+}
