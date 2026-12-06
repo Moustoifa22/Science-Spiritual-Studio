@@ -951,3 +951,231 @@ export async function evaluateFeynmanOralTranscript(
     modelUsed: res.modelUsed,
   }
 }
+
+// =========================================================================
+// SPRINT 14 : RAPPEL RAPIDE (SM-2) & ENTRELACEMENT (DÉFI CROISÉ)
+// =========================================================================
+
+export interface QuickRecallPromptResult {
+  ok: boolean
+  question?: string
+  answerKey?: string
+  isOfflineFallback?: boolean
+  error?: string
+}
+
+const QUICK_RECALL_SYSTEM_PROMPT = `Tu es le Mentor de Tafakkur Lab pour une micro-réactivation de répétition espacée (1 minute).
+Génère UNE seule question ciblée de récupération active (sans afficher le cours ni donner la formule dans la question) et sa correction synthétique (3 à 4 lignes max avec LaTeX $...$).
+
+Réponds UNIQUEMENT avec ces 2 balises XML exactes :
+<question>Question courte et concrète de rappel actif (1 à 2 phrases max).</question>
+<answer_key>Correction concise avec la loi clé, l'intuition physique et l'ordre de grandeur.</answer_key>`
+
+export async function generateQuickRecallPrompt(
+  session: ExplorationSession,
+): Promise<QuickRecallPromptResult> {
+  const prompt = [
+    `Concept à réactiver : ${session.title}`,
+    `Synthèse de référence :\n${session.phenomenonMarkdown.slice(0, 700)}`,
+    `Génère une flash-question de rappel actif (sans indice donné dans la question) + sa correction synthétique.`,
+  ].join('\n\n')
+
+  const res = await callGemini({
+    prompt,
+    systemInstruction: QUICK_RECALL_SYSTEM_PROMPT,
+    maxOutputTokens: 500,
+    timeoutMs: 25000,
+  })
+
+  if (!res.ok || !res.text) {
+    // Fallback 100 % hors-ligne basé sur les données déjà stockées dans la fiche
+    const fallbackQuestion =
+      session.pretestQuestion ||
+      `Explique de mémoire le mécanisme physique et l'équation clé de « ${session.title} », puis donne une application concrète.`
+    const fallbackAnswer =
+      session.challenge.hintMarkdown
+        ? `${session.challenge.hintMarkdown}\n\n${session.phenomenonMarkdown.slice(0, 420)}…`
+        : session.phenomenonMarkdown.slice(0, 500)
+    return {
+      ok: true,
+      question: fallbackQuestion,
+      answerKey: fallbackAnswer,
+      isOfflineFallback: true,
+    }
+  }
+
+  const raw = res.text.trim()
+  const qMatch = raw.match(/<question\b[^>]*>([\s\S]*?)(?:<\/question>|<answer_key|$)/i)
+  const aMatch = raw.match(/<answer_key\b[^>]*>([\s\S]*?)(?:<\/answer_key>|$)/i)
+
+  const question =
+    qMatch?.[1]?.trim() ||
+    session.pretestQuestion ||
+    `Restitue de mémoire le principe physique et la relation clé de « ${session.title} ».`
+  const answerKey =
+    aMatch?.[1]?.trim() || session.phenomenonMarkdown.slice(0, 500)
+
+  return {
+    ok: true,
+    question,
+    answerKey,
+    isOfflineFallback: false,
+  }
+}
+
+export interface InterleavingChallenge {
+  title: string
+  scenarioMarkdown: string
+  questionMarkdown: string
+}
+
+export interface GenerateInterleavingResult {
+  ok: boolean
+  challenge?: InterleavingChallenge
+  modelUsed?: string
+  error?: string
+}
+
+const INTERLEAVING_GENERATE_PROMPT = `Tu conçois un Défi Croisé (Entrelacement / Interleaving) de niveau ingénieur pour Tafakkur Lab.
+On te donne DEUX concepts scientifiques A et B.
+Crée un court scénario concret d'ingénierie ou de physique qui mobilise, couple ou oppose ces deux phénomènes SANS dire explicitement quelle loi appliquer en premier.
+Puis pose une question précise de discrimination / transfert (quelle loi domine, quel pont mathématique ou physique relie les deux).
+
+Réponds UNIQUEMENT avec ces 3 balises XML exactes (Markdown + LaTeX $...$) :
+<title>Titre court du scénario croisé (5 à 10 mots)</title>
+<scenario>Scénario concret et réaliste en 3 à 5 lignes (sans révéler la méthode).</scenario>
+<question>Question précise de discrimination ou de pont entre les deux concepts (1 à 2 phrases).</question>`
+
+export async function generateInterleavingChallenge(
+  sessionA: ExplorationSession,
+  sessionB: ExplorationSession,
+): Promise<GenerateInterleavingResult> {
+  const prompt = [
+    `Concept A : ${sessionA.title}\nRésumé A : ${sessionA.phenomenonMarkdown.slice(0, 400)}`,
+    `Concept B : ${sessionB.title}\nRésumé B : ${sessionB.phenomenonMarkdown.slice(0, 400)}`,
+    `Génère le scénario croisé dans les 3 balises XML demandées.`,
+  ].join('\n\n')
+
+  const res = await callGemini({
+    prompt,
+    systemInstruction: INTERLEAVING_GENERATE_PROMPT,
+    maxOutputTokens: 700,
+    timeoutMs: 30000,
+  })
+
+  if (!res.ok || !res.text) {
+    return {
+      ok: false,
+      error: res.error || 'Impossible de générer le défi croisé.',
+    }
+  }
+
+  const raw = res.text.trim()
+  const title =
+    raw.match(/<title\b[^>]*>([\s\S]*?)(?:<\/title>|<scenario|$)/i)?.[1]?.trim() ||
+    `Défi croisé : ${sessionA.title.slice(0, 24)} × ${sessionB.title.slice(0, 24)}`
+  const scenarioMarkdown =
+    raw.match(/<scenario\b[^>]*>([\s\S]*?)(?:<\/scenario>|<question|$)/i)?.[1]?.trim() ||
+    raw
+  const questionMarkdown =
+    raw.match(/<question\b[^>]*>([\s\S]*?)(?:<\/question>|$)/i)?.[1]?.trim() ||
+    'Quelle loi physique domine ici, et quel lien relie ces deux phénomènes ?'
+
+  return {
+    ok: true,
+    challenge: { title, scenarioMarkdown, questionMarkdown },
+    modelUsed: res.modelUsed,
+  }
+}
+
+export interface InterleavingVerdict {
+  score: number
+  bridgeStrengths: string[]
+  confusionsToAvoid: string[]
+  synthesis: string
+}
+
+export interface EvaluateInterleavingResult {
+  ok: boolean
+  verdict?: InterleavingVerdict
+  modelUsed?: string
+  error?: string
+}
+
+const INTERLEAVING_EVAL_PROMPT = `Tu évalues la réponse d'un élève ingénieur à un Défi Croisé (Entrelacement entre deux concepts A et B).
+Réponds UNIQUEMENT avec ces 4 balises XML exactes (Markdown + LaTeX $...$) :
+<score>Entier entre 0 et 100</score>
+<strengths>
+- Point fort court 1 (bon choix de loi, pont pertinent)
+- Point fort court 2
+</strengths>
+<confusions>
+- Confusion à éviter ou nuance manquante 1
+- Confusion à éviter 2
+</confusions>
+<synthesis>Synthèse claire en 2 à 3 phrases expliquant le pont exact entre les deux concepts.</synthesis>`
+
+export async function evaluateInterleavingAnswer(
+  sessionA: ExplorationSession,
+  sessionB: ExplorationSession,
+  challenge: InterleavingChallenge,
+  userAnswer: string,
+): Promise<EvaluateInterleavingResult> {
+  const cleaned = userAnswer.trim()
+  if (cleaned.length < 10) {
+    return {
+      ok: false,
+      error: 'Écris au moins une phrase d’analyse avant de valider ta réponse.',
+    }
+  }
+
+  const prompt = [
+    `Concept A : ${sessionA.title}`,
+    `Concept B : ${sessionB.title}`,
+    `Scénario : ${challenge.scenarioMarkdown}`,
+    `Question : ${challenge.questionMarkdown}`,
+    `Réponse de l'élève : "${cleaned}"`,
+    `Évalue sa réponse dans les 4 balises XML demandées.`,
+  ].join('\n\n')
+
+  const res = await callGemini({
+    prompt,
+    systemInstruction: INTERLEAVING_EVAL_PROMPT,
+    maxOutputTokens: 850,
+    timeoutMs: 30000,
+  })
+
+  if (!res.ok || !res.text) {
+    return {
+      ok: false,
+      error: res.error || 'Impossible d’évaluer ta réponse au défi croisé.',
+    }
+  }
+
+  const raw = res.text.trim()
+  const rawScore =
+    raw.match(/<score\b[^>]*>([\s\S]*?)(?:<\/score>|<strengths|$)/i)?.[1]?.trim() ?? ''
+  const scoreMatch = rawScore.match(/\d{1,3}/) ?? raw.match(/(\d{1,3})\s*\/\s*100/)
+  const parsedScore = scoreMatch
+    ? Math.max(0, Math.min(100, Number.parseInt(scoreMatch[1] ?? scoreMatch[0], 10)))
+    : 60
+
+  const strengthsRaw =
+    raw.match(/<strengths\b[^>]*>([\s\S]*?)(?:<\/strengths>|<confusions|$)/i)?.[1]?.trim() ?? ''
+  const confusionsRaw =
+    raw.match(/<confusions\b[^>]*>([\s\S]*?)(?:<\/confusions>|<synthesis|$)/i)?.[1]?.trim() ?? ''
+  const synthesis =
+    raw.match(/<synthesis\b[^>]*>([\s\S]*?)(?:<\/synthesis>|$)/i)?.[1]?.trim() ||
+    'Retiens bien le domaine de validité de chaque loi pour savoir laquelle mobiliser en premier face à un problème réel.'
+
+  return {
+    ok: true,
+    verdict: {
+      score: Number.isFinite(parsedScore) ? parsedScore : 60,
+      bridgeStrengths: parseBulletLines(strengthsRaw).slice(0, 3),
+      confusionsToAvoid: parseBulletLines(confusionsRaw).slice(0, 3),
+      synthesis,
+    },
+    modelUsed: res.modelUsed,
+  }
+}

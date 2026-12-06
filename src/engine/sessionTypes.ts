@@ -1,3 +1,5 @@
+import type { SpacedRepetitionState } from './spacedRepetition'
+
 export type ScienceDomainId =
   | 'energetique'
   | 'electricite'
@@ -76,6 +78,7 @@ export interface CognitiveJourney {
   pretest?: PretestState
   atelierRecall?: AtelierRecallState
   feynmanOral?: FeynmanOralState
+  spacedRepetition?: SpacedRepetitionState
   linkedNotebookId?: string
   linkedPageId?: string
   masteryScore?: number

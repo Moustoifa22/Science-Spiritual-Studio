@@ -5,6 +5,7 @@ import {
   BookMarked,
   BookOpen,
   CheckCircle2,
+  Clock,
   Compass,
   Download,
   Eye,
@@ -14,8 +15,10 @@ import {
   GraduationCap,
   MessageSquare,
   PenTool,
+  RotateCcw,
   Save,
   Search,
+  Shuffle,
   Sparkles,
   Trash2,
   Upload,
@@ -25,18 +28,30 @@ import { useLiveMentor } from '../context/LiveMentorContext'
 import { getDomainMeta, SCIENCE_DOMAINS } from '../data/scienceTopics'
 import type { SavedLibraryItem, ScienceDomainId } from '../engine/sessionTypes'
 import {
+  formatNextReviewLabel,
+  getDueSessions,
+  isDueForReview,
+  type ReviewRating,
+} from '../engine/spacedRepetition'
+import {
   deleteLibraryItem,
   exportLibraryToJson,
   getLibraryItems,
   importLibraryFromJson,
+  recordSpacedReview,
   updateItemNotes,
 } from '../services/libraryService'
 import { CognitiveProgressBar } from './CognitiveProgressBar'
+import { InterleavingModal } from './InterleavingModal'
 import { MathMarkdown } from './MathMarkdown'
+import { SpacedReviewModal } from './SpacedReviewModal'
 
 export interface LibraryViewProps {
   onOpenInExplore: (item: SavedLibraryItem) => void
-  onOpenInAtelier: (item: SavedLibraryItem) => void
+  onOpenInAtelier: (
+    item: SavedLibraryItem,
+    options?: { blankSheet?: boolean },
+  ) => void
   onGoToExplore: () => void
   onLibraryChanged?: () => void
 }
@@ -87,11 +102,48 @@ export function LibraryView({
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [syncNotice, setSyncNotice] = useState<SyncNotice | null>(null)
+  const [reviewingItemId, setReviewingItemId] = useState<string | null>(null)
+  const [isInterleavingOpen, setIsInterleavingOpen] = useState(false)
 
   // Detail view states
   const [showSolution, setShowSolution] = useState(false)
   const [notesDraft, setNotesDraft] = useState('')
   const [notesSavedLabel, setNotesSavedLabel] = useState<string | null>(null)
+
+  const dueItems = useMemo(() => getDueSessions(items), [items])
+  const reviewingItem = useMemo(
+    () => items.find((i) => i.id === reviewingItemId) ?? null,
+    [items, reviewingItemId],
+  )
+
+  const handleRateReview = (itemId: string, rating: ReviewRating) => {
+    const updated = recordSpacedReview(itemId, rating)
+    setItems(updated)
+    setReviewingItemId(null)
+    onLibraryChanged?.()
+    const target = updated.find((i) => i.id === itemId)
+    const nextLabel = formatNextReviewLabel(
+      target?.cognitiveJourney?.spacedRepetition?.nextReviewAt,
+    )
+    setSyncNotice({
+      ok: true,
+      message:
+        rating === 'again'
+          ? 'Fiche reprogrammée pour demain (J+1).'
+          : `Réactivation enregistrée ✓ — Étape 5 validée · Prochaine révision : ${nextLabel}.`,
+    })
+  }
+
+  const handleRecordPairGoodReview = (idA: string, idB: string) => {
+    recordSpacedReview(idA, 'good')
+    const updated = recordSpacedReview(idB, 'good')
+    setItems(updated)
+    onLibraryChanged?.()
+    setSyncNotice({
+      ok: true,
+      message: 'Révision « Bien » (SM-2) enregistrée sur les 2 fiches du défi croisé ✓',
+    })
+  }
 
   const selectedItem = useMemo(
     () => items.find((item) => item.id === selectedId) ?? null,
@@ -488,6 +540,21 @@ export function LibraryView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={items.length < 2}
+              onClick={() => setIsInterleavingOpen(true)}
+              title={
+                items.length < 2
+                  ? 'Enregistre au moins 2 fiches pour lancer un défi croisé'
+                  : 'Mélanger 2 concepts pour entraîner la discrimination'
+              }
+              className="inline-flex items-center gap-2 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-semibold text-sky-200 transition-colors hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Shuffle className="h-3.5 w-3.5" />
+              Défi croisé (Entrelacement)
+            </button>
+
             <input
               ref={fileInputRef}
               type="file"
@@ -543,6 +610,58 @@ export function LibraryView({
           </div>
         )}
       </section>
+
+      {/* Section À réactiver aujourd'hui (Répétition Espacée SM-2) */}
+      {dueItems.length > 0 && (
+        <section className="rounded-2xl border border-amber-400/30 bg-gradient-to-br from-[#191A26] via-[#151A26] to-[#121824] p-5">
+          <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/30 bg-amber-400/15 text-amber-300">
+                <RotateCcw className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="text-[11px] font-semibold tracking-wider text-amber-300 uppercase">
+                  Étape 5 · Répétition espacée (SM-2)
+                </p>
+                <h2 className="text-base font-semibold text-slate-100">
+                  À réactiver aujourd&apos;hui ({dueItems.length})
+                </h2>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {dueItems.map((dueItem) => {
+              const domainMeta = getDomainMeta(dueItem.domain)
+              return (
+                <div
+                  key={dueItem.id}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0B0F17]/80 px-3.5 py-3"
+                >
+                  <div className="min-w-0">
+                    <span
+                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${domainMeta.badgeClass}`}
+                    >
+                      {domainMeta.label}
+                    </span>
+                    <p className="mt-1 truncate text-xs font-semibold text-slate-100">
+                      {dueItem.title}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReviewingItemId(dueItem.id)}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-300"
+                  >
+                    <Clock className="h-3.5 w-3.5" />
+                    Réactiver (2 min)
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Recherche & Filtres par domaine */}
       {items.length > 0 && (
@@ -673,6 +792,13 @@ export function LibraryView({
             const domainMeta = getDomainMeta(item.domain)
             const isConfirming = confirmDeleteId === item.id
             const excerpt = buildPlainExcerpt(item.phenomenonMarkdown)
+            const itemDue = isDueForReview(item)
+            const itemAnchored = Boolean(
+              item.cognitiveJourney?.completedSteps.includes(5),
+            )
+            const nextReviewLabel = formatNextReviewLabel(
+              item.cognitiveJourney?.spacedRepetition?.nextReviewAt,
+            )
 
             return (
               <article
@@ -685,11 +811,27 @@ export function LibraryView({
                   className="space-y-3 text-left"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span
-                      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${domainMeta.badgeClass}`}
-                    >
-                      {domainMeta.label}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${domainMeta.badgeClass}`}
+                      >
+                        {domainMeta.label}
+                      </span>
+                      {itemDue ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                          <Clock className="h-2.5 w-2.5" />
+                          À réviser
+                        </span>
+                      ) : itemAnchored ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          Ancré ✓ · {nextReviewLabel}
+                        </span>
+                      ) : item.cognitiveJourney?.spacedRepetition ? (
+                        <span className="inline-flex items-center rounded-full border border-white/10 bg-[#0B0F17] px-2 py-0.5 text-[10px] text-slate-400">
+                          {nextReviewLabel}
+                        </span>
+                      ) : null}
+                    </div>
                     <span className="text-[11px] text-slate-500">
                       {formatFrenchDate(item.savedAt)}
                     </span>
@@ -767,6 +909,29 @@ export function LibraryView({
             )
           })}
         </section>
+      )}
+
+      {/* Modale Micro-réactivation SM-2 */}
+      {reviewingItem && (
+        <SpacedReviewModal
+          item={reviewingItem}
+          onClose={() => setReviewingItemId(null)}
+          onRate={handleRateReview}
+          onOpenBlankSheet={(target) =>
+            onOpenInAtelier(target, { blankSheet: true })
+          }
+          onStartFeynman={(target) => openFeynmanChallenge(target)}
+        />
+      )}
+
+      {/* Modale Défi Croisé (Entrelacement) */}
+      {isInterleavingOpen && items.length >= 2 && (
+        <InterleavingModal
+          items={items}
+          onClose={() => setIsInterleavingOpen(false)}
+          onOpenInAtelier={(target) => onOpenInAtelier(target)}
+          onRecordPairGoodReview={handleRecordPairGoodReview}
+        />
       )}
     </div>
   )

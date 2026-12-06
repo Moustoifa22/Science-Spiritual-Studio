@@ -114,6 +114,7 @@ import {
 export interface AtelierViewProps {
   activeSession: ExplorationSession | null
   targetPage?: { notebookId: string; pageId: string } | null
+  initialBlankSheetNonce?: number
   onUpdateSession?: (session: ExplorationSession) => void
   onBackToExplore?: () => void
   isFullscreen: boolean
@@ -186,6 +187,7 @@ function extractLatexForCopy(markdown: string): string {
 export function AtelierView({
   activeSession,
   targetPage,
+  initialBlankSheetNonce,
   onUpdateSession,
   onBackToExplore,
   isFullscreen,
@@ -485,6 +487,15 @@ export function AtelierView({
       setIsBlankSheetMode(false)
     }
   }, [activeSession?.id])
+
+  // Activate Blank Sheet mode when launched from SM-2 Micro-review
+  useEffect(() => {
+    if (initialBlankSheetNonce && initialBlankSheetNonce > 0 && activeSession) {
+      setIsFreeMode(false)
+      setIsBlankSheetMode(true)
+      setIsContextExpanded(true)
+    }
+  }, [initialBlankSheetNonce, activeSession?.id])
 
   // Auto-open linked notebook & page when navigating from Explorer / Library
   useEffect(() => {

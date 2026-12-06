@@ -14,7 +14,15 @@ import type {
   SessionMessage,
 } from '../engine/sessionTypes'
 
+import {
+  computeNextReview,
+  initSpacedRepetition,
+  type ReviewRating,
+  type SpacedRepetitionState,
+} from '../engine/spacedRepetition'
+
 const LIBRARY_STORAGE_KEY = 'tafakkur_library_v1'
+const VALID_RATINGS = new Set<ReviewRating>(['again', 'hard', 'good', 'easy'])
 
 const VALID_DOMAINS = new Set<string>([
   'energetique',
@@ -268,12 +276,38 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
       }
     }
 
+    let spacedRepetition: SpacedRepetitionState | undefined
+    if (cj.spacedRepetition && typeof cj.spacedRepetition === 'object') {
+      const sr = cj.spacedRepetition as Record<string, unknown>
+      if (
+        typeof sr.intervalDays === 'number' &&
+        typeof sr.easeFactor === 'number' &&
+        typeof sr.repetitions === 'number' &&
+        typeof sr.nextReviewAt === 'number'
+      ) {
+        spacedRepetition = {
+          intervalDays: Math.max(1, Math.round(sr.intervalDays)),
+          easeFactor: Math.max(1.3, Number(sr.easeFactor.toFixed(2))),
+          repetitions: Math.max(0, Math.round(sr.repetitions)),
+          nextReviewAt: sr.nextReviewAt,
+          lastReviewedAt:
+            typeof sr.lastReviewedAt === 'number' ? sr.lastReviewedAt : undefined,
+          lastRating:
+            typeof sr.lastRating === 'string' &&
+            VALID_RATINGS.has(sr.lastRating as ReviewRating)
+              ? (sr.lastRating as ReviewRating)
+              : undefined,
+        }
+      }
+    }
+
     cognitiveJourney = {
       currentStep,
       completedSteps,
       pretest,
       atelierRecall,
       feynmanOral,
+      spacedRepetition,
       linkedNotebookId:
         typeof cj.linkedNotebookId === 'string' && cj.linkedNotebookId.trim()
           ? cj.linkedNotebookId.trim()
@@ -365,14 +399,86 @@ export function saveSessionToLibrary(
   const existingItem = existing.find((item) => item.id === session.id)
   const rest = existing.filter((item) => item.id !== session.id)
 
+  const mergedJourney: CognitiveJourney = {
+    currentStep: session.cognitiveJourney?.currentStep ?? existingItem?.cognitiveJourney?.currentStep ?? 1,
+    completedSteps:
+      session.cognitiveJourney?.completedSteps ??
+      existingItem?.cognitiveJourney?.completedSteps ??
+      [],
+    pretest: session.cognitiveJourney?.pretest ?? existingItem?.cognitiveJourney?.pretest,
+    atelierRecall:
+      session.cognitiveJourney?.atelierRecall ??
+      existingItem?.cognitiveJourney?.atelierRecall,
+    feynmanOral:
+      session.cognitiveJourney?.feynmanOral ??
+      existingItem?.cognitiveJourney?.feynmanOral,
+    spacedRepetition:
+      session.cognitiveJourney?.spacedRepetition ??
+      existingItem?.cognitiveJourney?.spacedRepetition ??
+      initSpacedRepetition(),
+    linkedNotebookId:
+      session.cognitiveJourney?.linkedNotebookId ??
+      existingItem?.cognitiveJourney?.linkedNotebookId,
+    linkedPageId:
+      session.cognitiveJourney?.linkedPageId ??
+      existingItem?.cognitiveJourney?.linkedPageId,
+    masteryScore:
+      session.cognitiveJourney?.masteryScore ??
+      existingItem?.cognitiveJourney?.masteryScore,
+  }
+
   const savedItem: SavedLibraryItem = {
     ...session,
+    cognitiveJourney: mergedJourney,
     savedAt: new Date().toISOString(),
     personalNotes:
       personalNotes !== undefined ? personalNotes : existingItem?.personalNotes,
   }
 
   return writeLibraryItems([savedItem, ...rest])
+}
+
+/**
+ * Enregistre une révision SM-2 sur une fiche sauvegardée.
+ * Pour 'hard', 'good' ou 'easy', valide l'Étape 5 (Ancrage) et met à jour masteryScore.
+ */
+export function recordSpacedReview(
+  id: string,
+  rating: ReviewRating,
+  now = Date.now(),
+): SavedLibraryItem[] {
+  const existing = getLibraryItems()
+  const next = existing.map((item) => {
+    if (item.id !== id) return item
+    const prevJourney: CognitiveJourney = item.cognitiveJourney ?? {
+      currentStep: 1,
+      completedSteps: [],
+      masteryScore: 0,
+    }
+    const nextSr = computeNextReview(prevJourney.spacedRepetition, rating, now)
+    const validatedAnchor = rating !== 'again'
+    const nextCompleted = validatedAnchor
+      ? Array.from(new Set([...prevJourney.completedSteps, 5]))
+      : prevJourney.completedSteps
+    const allFiveDone = [1, 2, 3, 4, 5].every((step) => nextCompleted.includes(step))
+    const nextMastery = validatedAnchor
+      ? allFiveDone
+        ? 100
+        : Math.max(prevJourney.masteryScore ?? 0, Math.min(100, nextCompleted.length * 20))
+      : prevJourney.masteryScore ?? 0
+
+    return {
+      ...item,
+      cognitiveJourney: {
+        ...prevJourney,
+        currentStep: validatedAnchor ? (5 as CognitiveStep) : prevJourney.currentStep,
+        completedSteps: nextCompleted,
+        spacedRepetition: nextSr,
+        masteryScore: nextMastery,
+      },
+    }
+  })
+  return writeLibraryItems(next)
 }
 
 export function updateItemNotes(

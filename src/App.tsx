@@ -19,6 +19,7 @@ import type {
   ExplorationSession,
   SavedLibraryItem,
 } from './engine/sessionTypes'
+import { getDueSessions } from './engine/spacedRepetition'
 import { ensureLinkedAtelierPage } from './services/atelierDb'
 import { getApiKey, getSelectedModel } from './services/geminiService'
 import { getLibraryItems, saveSessionToLibrary } from './services/libraryService'
@@ -44,7 +45,11 @@ function AppShell() {
   const [hasApiKey, setHasApiKey] = useState<boolean>(() => Boolean(getApiKey()))
   const [selectedModel, setSelectedModel] = useState<string>(() => getSelectedModel())
   const [libraryCount, setLibraryCount] = useState<number>(() => getLibraryItems().length)
+  const [dueCount, setDueCount] = useState<number>(
+    () => getDueSessions(getLibraryItems()).length,
+  )
   const [isAtelierFullscreen, setIsAtelierFullscreen] = useState(false)
+  const [startBlankSheetNonce, setStartBlankSheetNonce] = useState(0)
   const [targetAtelierPage, setTargetAtelierPage] = useState<{
     notebookId: string
     pageId: string
@@ -69,11 +74,16 @@ function AppShell() {
   }, [])
 
   const refreshLibraryCount = useCallback(() => {
-    setLibraryCount(getLibraryItems().length)
+    const all = getLibraryItems()
+    setLibraryCount(all.length)
+    setDueCount(getDueSessions(all).length)
   }, [])
 
   const handleOpenInAtelier = useCallback(
-    async (session: ExplorationSession) => {
+    async (
+      session: ExplorationSession,
+      options?: { blankSheet?: boolean },
+    ) => {
       try {
         const { notebookId, pageId } = await ensureLinkedAtelierPage({
           conceptTitle: session.title,
@@ -102,9 +112,15 @@ function AppShell() {
         refreshLibraryCount()
         setActiveSession(updatedSession)
         setTargetAtelierPage({ notebookId, pageId })
+        if (options?.blankSheet) {
+          setStartBlankSheetNonce((n) => n + 1)
+        }
         setActiveTab('atelier')
       } catch {
         setActiveSession(session)
+        if (options?.blankSheet) {
+          setStartBlankSheetNonce((n) => n + 1)
+        }
         setActiveTab('atelier')
       }
     },
@@ -169,8 +185,18 @@ function AppShell() {
                     {item.label}
                   </span>
                   {showCount && (
-                    <span className="rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
-                      {libraryCount}
+                    <span className="flex items-center gap-1">
+                      {dueCount > 0 && (
+                        <span
+                          title={`${dueCount} concept(s) à réactiver aujourd'hui`}
+                          className="rounded-md border border-amber-400/40 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                        >
+                          {dueCount}
+                        </span>
+                      )}
+                      <span className="rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                        {libraryCount}
+                      </span>
                     </span>
                   )}
                 </button>
@@ -312,6 +338,7 @@ function AppShell() {
           <AtelierView
             activeSession={activeSession}
             targetPage={targetAtelierPage}
+            initialBlankSheetNonce={startBlankSheetNonce}
             onUpdateSession={handleUpdateSession}
             onBackToExplore={() => handleSelectTab('explorer')}
             isFullscreen={isAtelierFullscreen}
