@@ -37,6 +37,7 @@ import {
   MessageSquare,
   Minimize2,
   Minus,
+  PanelLeft,
   Pen,
   Pencil,
   PenTool,
@@ -50,7 +51,6 @@ import {
   Shield,
   Sparkles,
   Square,
-  Target,
   Trash2,
   Undo2,
   X,
@@ -98,12 +98,8 @@ import {
   exportPagesToPdf,
   importPdfToPages,
 } from '../services/pdfService'
-import {
-  ColorSlotsControl,
-  loadSavedPalette,
-  persistPalette,
-  StrokeSizeControl,
-} from './AtelierColorPalette'
+import { ColorSlotsControl, loadSavedPalette, persistPalette, StrokeSizeControl } from './AtelierColorPalette'
+import { FullscreenSplitPane } from './FullscreenSplitPane'
 import { MathMarkdown } from './MathMarkdown'
 import { PageThumbnailsModal } from './PageThumbnailsModal'
 import {
@@ -2075,8 +2071,19 @@ export function AtelierView({
   // =========================================================================
   if (isFullscreen) {
     return (
-      <div className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#0B0F17]">
-        <div className="relative h-full w-full flex-1">
+      <div className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#0B0F17] md:flex-row">
+        {/* Volet côte à côte (Split-Screen 30 % / 70 % sur tablette paysage) */}
+        {isFullscreenMissionOpen && (
+          <FullscreenSplitPane
+            activeSession={activeSession}
+            usingChallenge={usingChallenge}
+            missionContent={renderMissionBody()}
+            notebooks={notebooks}
+            onClose={() => setIsFullscreenMissionOpen(false)}
+          />
+        )}
+
+        <div className="relative min-h-0 min-w-0 flex-1">
           {activePage ? (
             <WhiteboardCanvas
               ref={whiteboardRef}
@@ -2115,8 +2122,8 @@ export function AtelierView({
             </div>
           )}
 
-          {/* Barre d'outils flottante centrée en haut */}
-          <div className="pointer-events-none fixed inset-x-0 top-3 z-30 flex justify-center px-3">
+          {/* Barre d'outils flottante centrée sur la feuille */}
+          <div className="pointer-events-none absolute inset-x-0 top-3 z-30 flex justify-center px-3">
             {isFloatingToolbarCollapsed ? (
               <div className="pointer-events-auto flex items-center gap-2 rounded-2xl border border-white/15 bg-[#0E1420]/90 px-3 py-1.5 shadow-xl backdrop-blur-md">
                 <button
@@ -2207,38 +2214,39 @@ export function AtelierView({
                   </button>
                 </div>
 
-                {/* Mission & Mode Feuille Blanche (quand lié à une fiche) */}
-                {usingChallenge && activeSession && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setIsFullscreenMissionOpen((prev) => !prev)}
-                      title="Afficher / Masquer la consigne (Schéma & Démo)"
-                      className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
-                        isFullscreenMissionOpen
-                          ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
-                          : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-sky-400/35 hover:text-sky-200'
-                      }`}
-                    >
-                      <Target className="h-3.5 w-3.5 text-sky-300" />
-                      <span className="hidden sm:inline">Mission</span>
-                    </button>
+                {/* Volet côte à côte (Cours / Consigne / PDF Réf) */}
+                <button
+                  type="button"
+                  onClick={() => setIsFullscreenMissionOpen((prev) => !prev)}
+                  title="Volet côte à côte : Cours, Consigne ou PDF de référence"
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                    isFullscreenMissionOpen
+                      ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-sky-400/35 hover:text-sky-200'
+                  }`}
+                >
+                  <PanelLeft className="h-3.5 w-3.5 text-sky-300" />
+                  <span className="hidden sm:inline">
+                    {usingChallenge && activeSession ? 'Cours / Mission' : 'PDF / Réf'}
+                  </span>
+                </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setIsBlankSheetMode((prev) => !prev)}
-                      aria-pressed={isBlankSheetMode}
-                      title="Mode Feuille Blanche (Test de mémoire sans formules)"
-                      className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
-                        isBlankSheetMode
-                          ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
-                          : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-violet-400/35 hover:text-violet-200'
-                      }`}
-                    >
-                      <EyeOff className="h-3.5 w-3.5 text-violet-300" />
-                      <span className="hidden lg:inline">Feuille blanche</span>
-                    </button>
-                  </>
+                {/* Mode Feuille Blanche (quand lié à une fiche) */}
+                {usingChallenge && activeSession && (
+                  <button
+                    type="button"
+                    onClick={() => setIsBlankSheetMode((prev) => !prev)}
+                    aria-pressed={isBlankSheetMode}
+                    title="Mode Feuille Blanche (Test de mémoire sans formules)"
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                      isBlankSheetMode
+                        ? 'border-violet-400/45 bg-violet-500/20 text-violet-200'
+                        : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-violet-400/35 hover:text-violet-200'
+                    }`}
+                  >
+                    <EyeOff className="h-3.5 w-3.5 text-violet-300" />
+                    <span className="hidden lg:inline">Feuille blanche</span>
+                  </button>
                 )}
 
                 {/* Analyser / Évaluer + Tiroir Mentor */}
@@ -2350,28 +2358,6 @@ export function AtelierView({
               </div>
             )}
           </div>
-
-          {/* Consigne Mission flottante en Plein écran */}
-          {usingChallenge && activeSession && isFullscreenMissionOpen && (
-            <div className="fixed top-20 left-1/2 z-30 w-[min(92vw,560px)] -translate-x-1/2 rounded-2xl border border-white/15 bg-[#0E1420]/95 p-4 shadow-2xl backdrop-blur-md">
-              <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-white/10 pb-2">
-                <span className="truncate text-xs font-semibold text-slate-100">
-                  {activeSession.title}
-                </span>
-                <button
-                  type="button"
-                  aria-label="Fermer la mission"
-                  onClick={() => setIsFullscreenMissionOpen(false)}
-                  className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="max-h-[42dvh] overflow-y-auto pr-1">
-                {renderMissionBody()}
-              </div>
-            </div>
-          )}
 
           {/* Tiroir coulissant Retour du Mentor */}
           {isMentorDrawerOpen && (
