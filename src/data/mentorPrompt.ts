@@ -20,7 +20,11 @@ export const SESSION_FORMAT_INSTRUCTION = `Génère une session d'exploration sc
 
 Format exact obligatoire :
 <title>Titre court du sujet (5 à 12 mots)</title>
-<phenomenon>Explication scientifique concise et dense (150 à 220 mots), structurée avec 2 sous-titres courts (### ...), lois ou études scientifiques réelles, 1 à 2 équations LaTeX propres et 1 exemple concret du quotidien ou de l'ingénierie.</phenomenon>
+<pretest_question>Une question courte et concrète d'intuition physique (2 à 3 phrases max, ZÉRO équation ni formule) qui met en jeu une situation réelle ou du quotidien pour obliger l'élève à formuler son intuition avant de voir le cours.</pretest_question>
+<pretest_hints>Indice intuitif 1 (sans équation) | Indice intuitif 2 (sans équation)</pretest_hints>
+<modeling_step_1>Intuition & Mécanisme physique (70 à 100 mots) : explique qualitativement ce qui se passe physiquement, les causes et effets, et pourquoi l'intuition fonctionne ou piège, sans encore développer les calculs lourds.</modeling_step_1>
+<modeling_step_2>Mise en équation pas à pas (80 à 120 mots) : pose les grandeurs avec unités SI, les lois fondamentales et 1 à 2 équations LaTeX propres montrant comment le mécanisme se formalise.</modeling_step_2>
+<modeling_step_3>Ordres de grandeur & Applications ingénieur (70 à 100 mots) : donne des valeurs numériques typiques réelles et 1 à 2 applications concrètes en ingénierie ou dans la nature.</modeling_step_3>
 <contemplation>Réflexion tafakkur sobre et profonde (80 à 120 mots) mettant en lumière la finesse des constantes, l'équilibre ou l'ordre du phénomène naturel (sans concordisme forcé ni citation fabriquée).</contemplation>
 <challenge_title>Titre court du défi de démonstration</challenge_title>
 <challenge_statement>Énoncé clair et précis d'un mini-problème de démonstration niveau ingénieur (dérivation, intégration, bilan énergétique/électrique, rendement ou ordre de grandeur) avec données numériques ou symboliques.</challenge_statement>

@@ -1,7 +1,9 @@
 import { MENTOR_SYSTEM_PROMPT, SESSION_FORMAT_INSTRUCTION } from '../data/mentorPrompt'
 import type {
+  CognitiveJourney,
   DemonstrationChallenge,
   ExplorationSession,
+  ModelingStepBlock,
   ScienceDomainId,
   SessionMessage,
 } from '../engine/sessionTypes'
@@ -396,6 +398,11 @@ export async function testGeminiConnection(): Promise<GeminiConnectionTestResult
 
 const SESSION_XML_TAGS = [
   'title',
+  'pretest_question',
+  'pretest_hints',
+  'modeling_step_1',
+  'modeling_step_2',
+  'modeling_step_3',
   'phenomenon',
   'contemplation',
   'challenge_title',
@@ -404,6 +411,18 @@ const SESSION_XML_TAGS = [
   'challenge_solution',
   'challenge_tools',
 ] as const
+
+const MODELING_STEP_TITLES = [
+  '1. Intuition & Mécanisme physique',
+  '2. Mise en équation pas à pas',
+  '3. Ordres de grandeur & Applications ingénieur',
+] as const
+
+const PRETEST_FEEDBACK_SYSTEM_PROMPT = `Tu es le Mentor bienveillant de Tafakkur Lab. L'élève vient de répondre à une question de pré-test d'intuition physique AVANT de lire le cours.
+Consignes strictes :
+- Réponds en français en 3 à 4 lignes maximum, chaleureux, clair et rigoureux.
+- Pars TOUJOURS de ce que l'élève a proposé : valorise ce qui est juste dans son intuition, puis nuance ou corrige doucement la piste manquante.
+- Ne balance pas tout le cours ni de longs calculs ; donne juste le déclic qui lui donne envie de découvrir la modélisation juste en dessous.`
 
 function extractXmlTag(text: string, tagName: string): string {
   const closedRegex = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)</${tagName}>`, 'i')
@@ -470,7 +489,34 @@ export async function generateExplorationSession(params: {
 
   const rawText = result.text.trim()
   const title = extractXmlTag(rawText, 'title') || cleanedPrompt.slice(0, 80)
-  const phenomenonMarkdown = extractXmlTag(rawText, 'phenomenon')
+  const pretestQuestion = extractXmlTag(rawText, 'pretest_question') || undefined
+  const rawPretestHints = extractXmlTag(rawText, 'pretest_hints')
+  const pretestHints = rawPretestHints
+    ? rawPretestHints
+        .split('|')
+        .map((item) => item.replace(/^[-*•\s]+/, '').trim())
+        .filter((item) => item.length > 0)
+    : []
+
+  const step1 = extractXmlTag(rawText, 'modeling_step_1')
+  const step2 = extractXmlTag(rawText, 'modeling_step_2')
+  const step3 = extractXmlTag(rawText, 'modeling_step_3')
+  const modelingSteps: ModelingStepBlock[] = [step1, step2, step3]
+    .map((markdown, idx) => ({
+      title: MODELING_STEP_TITLES[idx],
+      markdown: markdown.trim(),
+    }))
+    .filter((block) => block.markdown.length > 0)
+
+  const rawPhenomenon = extractXmlTag(rawText, 'phenomenon')
+  const phenomenonMarkdown =
+    rawPhenomenon ||
+    (modelingSteps.length > 0
+      ? modelingSteps
+          .map((block) => `### ${block.title}\n\n${block.markdown}`)
+          .join('\n\n')
+      : '')
+
   const contemplationMarkdown =
     extractXmlTag(rawText, 'contemplation') ||
     "Prenez un instant pour contempler la cohérence mathématique et l'équilibre des lois physiques qui gouvernent ce phénomène."
@@ -506,6 +552,20 @@ export async function generateExplorationSession(params: {
     toolsNeeded,
   }
 
+  const cognitiveJourney: CognitiveJourney = {
+    currentStep: pretestQuestion ? 1 : 2,
+    completedSteps: [],
+    pretest: pretestQuestion
+      ? {
+          question: pretestQuestion,
+          hints: pretestHints.length > 0 ? pretestHints : undefined,
+          userAttempt: '',
+          feedback: '',
+        }
+      : undefined,
+    masteryScore: 0,
+  }
+
   const session: ExplorationSession = {
     id: createSessionId(),
     createdAt: new Date().toISOString(),
@@ -518,12 +578,50 @@ export async function generateExplorationSession(params: {
     challenge,
     messages: [],
     modelUsed: result.modelUsed,
+    pretestQuestion,
+    pretestHints: pretestHints.length > 0 ? pretestHints : undefined,
+    modelingSteps: modelingSteps.length > 0 ? modelingSteps : undefined,
+    cognitiveJourney,
   }
 
   return {
     ok: true,
     session,
   }
+}
+
+export async function evaluatePretestIntuition(params: {
+  topicTitle: string
+  pretestQuestion: string
+  userAttempt: string
+  phenomenonContext?: string
+}): Promise<GeminiCallResult> {
+  const attempt = params.userAttempt.trim()
+  if (!attempt) {
+    return {
+      ok: false,
+      error: 'Écris quelques mots sur ton intuition avant de la tester.',
+    }
+  }
+
+  const prompt = [
+    `Sujet : ${params.topicTitle}`,
+    `Question de pré-test : ${params.pretestQuestion}`,
+    params.phenomenonContext
+      ? `Repère scientifique (ne pas réciter, juste pour vérifier la justesse) : ${params.phenomenonContext.slice(0, 700)}`
+      : '',
+    `Intuition proposée par l'élève : "${attempt}"`,
+    `Donne un retour bienveillant et ciblé en 3 à 4 lignes maximum.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+
+  return callGemini({
+    prompt,
+    systemInstruction: PRETEST_FEEDBACK_SYSTEM_PROMPT,
+    maxOutputTokens: 450,
+    timeoutMs: 25000,
+  })
 }
 
 export async function analyzeDemonstration(

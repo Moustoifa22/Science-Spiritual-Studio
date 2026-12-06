@@ -13,9 +13,15 @@ import { LibraryView } from './components/LibraryView'
 import { LiveMentorDock } from './components/LiveMentorDock'
 import { SettingsView } from './components/SettingsView'
 import { LiveMentorProvider, useLiveMentor } from './context/LiveMentorContext'
-import type { ExplorationSession, SavedLibraryItem } from './engine/sessionTypes'
+import type {
+  CognitiveJourney,
+  CognitiveStep,
+  ExplorationSession,
+  SavedLibraryItem,
+} from './engine/sessionTypes'
+import { ensureLinkedAtelierPage } from './services/atelierDb'
 import { getApiKey, getSelectedModel } from './services/geminiService'
-import { getLibraryItems } from './services/libraryService'
+import { getLibraryItems, saveSessionToLibrary } from './services/libraryService'
 
 type TabId = 'explorer' | 'atelier' | 'bibliotheque' | 'parametres'
 
@@ -39,6 +45,10 @@ function AppShell() {
   const [selectedModel, setSelectedModel] = useState<string>(() => getSelectedModel())
   const [libraryCount, setLibraryCount] = useState<number>(() => getLibraryItems().length)
   const [isAtelierFullscreen, setIsAtelierFullscreen] = useState(false)
+  const [targetAtelierPage, setTargetAtelierPage] = useState<{
+    notebookId: string
+    pageId: string
+  } | null>(null)
 
   const { status: liveStatus, openDock } = useLiveMentor()
 
@@ -62,10 +72,44 @@ function AppShell() {
     setLibraryCount(getLibraryItems().length)
   }, [])
 
-  const handleOpenInAtelier = useCallback((session: ExplorationSession) => {
-    setActiveSession(session)
-    setActiveTab('atelier')
-  }, [])
+  const handleOpenInAtelier = useCallback(
+    async (session: ExplorationSession) => {
+      try {
+        const { notebookId, pageId } = await ensureLinkedAtelierPage({
+          conceptTitle: session.title,
+          challengeTitle: session.challenge.title,
+          existingNotebookId: session.cognitiveJourney?.linkedNotebookId,
+          existingPageId: session.cognitiveJourney?.linkedPageId,
+        })
+
+        const prevJourney: CognitiveJourney = session.cognitiveJourney ?? {
+          currentStep: session.pretestQuestion ? 1 : 2,
+          completedSteps: [],
+          masteryScore: 0,
+        }
+
+        const updatedSession: ExplorationSession = {
+          ...session,
+          cognitiveJourney: {
+            ...prevJourney,
+            currentStep: Math.max(prevJourney.currentStep, 3) as CognitiveStep,
+            linkedNotebookId: notebookId,
+            linkedPageId: pageId,
+          },
+        }
+
+        saveSessionToLibrary(updatedSession)
+        refreshLibraryCount()
+        setActiveSession(updatedSession)
+        setTargetAtelierPage({ notebookId, pageId })
+        setActiveTab('atelier')
+      } catch {
+        setActiveSession(session)
+        setActiveTab('atelier')
+      }
+    },
+    [refreshLibraryCount],
+  )
 
   const handleOpenSavedInExplore = useCallback((item: SavedLibraryItem) => {
     setActiveSession(item)
@@ -258,6 +302,8 @@ function AppShell() {
         {activeTab === 'atelier' && (
           <AtelierView
             activeSession={activeSession}
+            targetPage={targetAtelierPage}
+            onBackToExplore={() => handleSelectTab('explorer')}
             isFullscreen={isAtelierFullscreen}
             onToggleFullscreen={handleToggleFullscreen}
             onGoToSettings={() => handleSelectTab('parametres')}

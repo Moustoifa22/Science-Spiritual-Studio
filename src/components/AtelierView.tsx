@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlignJustify,
+  ArrowLeft,
   ArrowUpRight,
   Axis3d,
   BookMarked,
@@ -24,6 +25,7 @@ import {
   Highlighter,
   ImagePlus,
   Lasso,
+  Link2,
   Loader2,
   Maximize2,
   MessageSquare,
@@ -57,6 +59,7 @@ import {
   deleteNotebook,
   deletePage,
   initAtelierDb,
+  listNotebooks,
   listPages,
   NOTEBOOK_COLORS,
   renameNotebook,
@@ -98,6 +101,8 @@ import {
 
 export interface AtelierViewProps {
   activeSession: ExplorationSession | null
+  targetPage?: { notebookId: string; pageId: string } | null
+  onBackToExplore?: () => void
   isFullscreen: boolean
   onToggleFullscreen: (next?: boolean) => void
   onGoToSettings: () => void
@@ -167,6 +172,8 @@ function extractLatexForCopy(markdown: string): string {
 
 export function AtelierView({
   activeSession,
+  targetPage,
+  onBackToExplore,
   isFullscreen,
   onToggleFullscreen,
   onGoToSettings,
@@ -441,6 +448,33 @@ export function AtelierView({
       setIsContextExpanded(true)
     }
   }, [activeSession?.id])
+
+  // Auto-open linked notebook & page when navigating from Explorer / Library
+  useEffect(() => {
+    if (!dbReady || !targetPage) return
+    let cancelled = false
+    void (async () => {
+      await flushPendingSave()
+      const [allNbs, targetPages] = await Promise.all([
+        listNotebooks(),
+        listPages(targetPage.notebookId),
+      ])
+      if (cancelled) return
+      const nbExists = allNbs.some((nb) => nb.id === targetPage.notebookId)
+      if (!nbExists || targetPages.length === 0) return
+      const matchedPage =
+        targetPages.find((pg) => pg.id === targetPage.pageId) ?? targetPages[0]
+      setNotebooks(allNbs)
+      setActiveNotebookId(targetPage.notebookId)
+      setPages(targetPages)
+      setActivePageId(matchedPage.id)
+      syncPageAppearance(matchedPage)
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [dbReady, targetPage?.notebookId, targetPage?.pageId, flushPendingSave, syncPageAppearance])
 
   useEffect(() => {
     setConfirmDeletePage(false)
@@ -1681,6 +1715,29 @@ export function AtelierView({
             <Settings className="h-3.5 w-3.5" />
             Paramètres
           </button>
+        </div>
+      )}
+
+      {/* Bandeau de liaison directe avec une fiche Explorer */}
+      {activeSession && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-400/25 bg-emerald-500/8 px-4 py-2.5">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-emerald-200">
+            <Link2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            <span className="shrink-0 font-medium text-emerald-300/90">Lié à :</span>
+            <span className="truncate font-semibold text-slate-100">
+              {activeSession.title}
+            </span>
+          </div>
+          {onBackToExplore && (
+            <button
+              type="button"
+              onClick={onBackToExplore}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-[#0B0F17]/80 px-3 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-400/50 hover:bg-emerald-500/15"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Retour à la fiche
+            </button>
+          )}
         </div>
       )}
 

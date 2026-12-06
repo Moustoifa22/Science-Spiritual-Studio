@@ -27,6 +27,30 @@ export interface SessionMessage {
   text: string
 }
 
+export type CognitiveStep = 1 | 2 | 3 | 4 | 5
+
+export interface PretestState {
+  question: string
+  hints?: string[]
+  userAttempt: string
+  feedback: string
+  completedAt?: number
+}
+
+export interface ModelingStepBlock {
+  title: string
+  markdown: string
+}
+
+export interface CognitiveJourney {
+  currentStep: CognitiveStep
+  completedSteps: number[]
+  pretest?: PretestState
+  linkedNotebookId?: string
+  linkedPageId?: string
+  masteryScore?: number
+}
+
 export interface ExplorationSession {
   id: string
   createdAt: string
@@ -37,6 +61,10 @@ export interface ExplorationSession {
   challenge: DemonstrationChallenge
   messages: SessionMessage[]
   modelUsed?: string
+  pretestQuestion?: string
+  pretestHints?: string[]
+  modelingSteps?: ModelingStepBlock[]
+  cognitiveJourney?: CognitiveJourney
 }
 
 export interface SavedLibraryItem extends ExplorationSession {

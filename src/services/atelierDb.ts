@@ -335,6 +335,105 @@ export async function appendPdfPagesToNotebook(
   return [...existing, ...newPages]
 }
 
+export async function ensureLinkedAtelierPage(params: {
+  conceptTitle: string
+  challengeTitle: string
+  existingNotebookId?: string
+  existingPageId?: string
+}): Promise<{ notebookId: string; pageId: string }> {
+  await requestPersistentStorage()
+
+  // 1. Reuse existing linked page if both notebook and page still exist
+  if (params.existingNotebookId && params.existingPageId) {
+    const [nb, pg] = await Promise.all([
+      atelierDb.notebooks.get(params.existingNotebookId),
+      atelierDb.pages.get(params.existingPageId),
+    ])
+    if (nb && pg && pg.notebookId === nb.id) {
+      return { notebookId: nb.id, pageId: pg.id }
+    }
+  }
+
+  const now = Date.now()
+  const shortConcept =
+    params.conceptTitle.trim().length > 36
+      ? `${params.conceptTitle.trim().slice(0, 35)}…`
+      : params.conceptTitle.trim() || 'Concept'
+  const notebookTitle = `Tafakkur — ${shortConcept}`
+  const pageTitle = `Défi : ${params.challengeTitle.trim() || shortConcept}`
+
+  // 2. If notebook exists (or a notebook with exact title already exists), add page to it
+  let targetNotebook = params.existingNotebookId
+    ? await atelierDb.notebooks.get(params.existingNotebookId)
+    : undefined
+
+  if (!targetNotebook) {
+    const allNbs = await listNotebooks()
+    targetNotebook = allNbs.find((nb) => nb.title === notebookTitle)
+  }
+
+  if (targetNotebook) {
+    const existingPages = await listPages(targetNotebook.id)
+    const newPage: AtelierPage = {
+      id: createId('pg'),
+      notebookId: targetNotebook.id,
+      order: existingPages.length,
+      title: pageTitle,
+      background: 'grid',
+      paperColor: 'white',
+      strokes: [],
+      images: [],
+      backgroundImage: null,
+      updatedAt: now,
+    }
+
+    await atelierDb.transaction(
+      'rw',
+      atelierDb.notebooks,
+      atelierDb.pages,
+      async () => {
+        await atelierDb.pages.add(newPage)
+        await atelierDb.notebooks.update(targetNotebook.id, { updatedAt: now })
+      },
+    )
+
+    return { notebookId: targetNotebook.id, pageId: newPage.id }
+  }
+
+  // 3. Otherwise create a brand new dedicated notebook + challenge page (white grid)
+  const notebook: AtelierNotebook = {
+    id: createId('nb'),
+    title: notebookTitle,
+    color: NOTEBOOK_COLORS[0],
+    createdAt: now,
+    updatedAt: now,
+  }
+  const page: AtelierPage = {
+    id: createId('pg'),
+    notebookId: notebook.id,
+    order: 0,
+    title: pageTitle,
+    background: 'grid',
+    paperColor: 'white',
+    strokes: [],
+    images: [],
+    backgroundImage: null,
+    updatedAt: now,
+  }
+
+  await atelierDb.transaction(
+    'rw',
+    atelierDb.notebooks,
+    atelierDb.pages,
+    async () => {
+      await atelierDb.notebooks.add(notebook)
+      await atelierDb.pages.add(page)
+    },
+  )
+
+  return { notebookId: notebook.id, pageId: page.id }
+}
+
 export async function initAtelierDb(): Promise<{
   notebooks: AtelierNotebook[]
   activeNotebook: AtelierNotebook

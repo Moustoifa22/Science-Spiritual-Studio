@@ -1,6 +1,10 @@
 import type {
+  CognitiveJourney,
+  CognitiveStep,
   DemonstrationChallenge,
   ExplorationSession,
+  ModelingStepBlock,
+  PretestState,
   SavedLibraryItem,
   ScienceDomainId,
   SessionMessage,
@@ -105,6 +109,87 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
       ? (record.domain as ScienceDomainId | 'libre')
       : 'libre'
 
+  const pretestQuestion =
+    typeof record.pretestQuestion === 'string' && record.pretestQuestion.trim()
+      ? record.pretestQuestion.trim()
+      : undefined
+
+  const pretestHints = Array.isArray(record.pretestHints)
+    ? record.pretestHints
+        .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+        .map((h) => h.trim())
+    : undefined
+
+  const modelingSteps: ModelingStepBlock[] | undefined = Array.isArray(
+    record.modelingSteps,
+  )
+    ? record.modelingSteps
+        .filter(
+          (step): step is ModelingStepBlock =>
+            Boolean(step) &&
+            typeof step === 'object' &&
+            typeof (step as Record<string, unknown>).title === 'string' &&
+            typeof (step as Record<string, unknown>).markdown === 'string' &&
+            ((step as Record<string, unknown>).markdown as string).trim().length > 0,
+        )
+        .map((step) => ({
+          title: step.title.trim(),
+          markdown: step.markdown.trim(),
+        }))
+    : undefined
+
+  let cognitiveJourney: CognitiveJourney | undefined
+  if (record.cognitiveJourney && typeof record.cognitiveJourney === 'object') {
+    const cj = record.cognitiveJourney as Record<string, unknown>
+    const rawStep = typeof cj.currentStep === 'number' ? cj.currentStep : 1
+    const currentStep: CognitiveStep =
+      rawStep === 1 || rawStep === 2 || rawStep === 3 || rawStep === 4 || rawStep === 5
+        ? rawStep
+        : 1
+    const completedSteps = Array.isArray(cj.completedSteps)
+      ? cj.completedSteps.filter(
+          (s): s is number => typeof s === 'number' && s >= 1 && s <= 5,
+        )
+      : []
+
+    let pretest: PretestState | undefined
+    if (cj.pretest && typeof cj.pretest === 'object') {
+      const pt = cj.pretest as Record<string, unknown>
+      if (typeof pt.question === 'string' && pt.question.trim()) {
+        pretest = {
+          question: pt.question.trim(),
+          hints: Array.isArray(pt.hints)
+            ? pt.hints.filter(
+                (h): h is string => typeof h === 'string' && h.trim().length > 0,
+              )
+            : undefined,
+          userAttempt: typeof pt.userAttempt === 'string' ? pt.userAttempt : '',
+          feedback: typeof pt.feedback === 'string' ? pt.feedback : '',
+          completedAt:
+            typeof pt.completedAt === 'number' ? pt.completedAt : undefined,
+        }
+      }
+    }
+
+    cognitiveJourney = {
+      currentStep,
+      completedSteps,
+      pretest,
+      linkedNotebookId:
+        typeof cj.linkedNotebookId === 'string' && cj.linkedNotebookId.trim()
+          ? cj.linkedNotebookId.trim()
+          : undefined,
+      linkedPageId:
+        typeof cj.linkedPageId === 'string' && cj.linkedPageId.trim()
+          ? cj.linkedPageId.trim()
+          : undefined,
+      masteryScore:
+        typeof cj.masteryScore === 'number'
+          ? Math.max(0, Math.min(100, cj.masteryScore))
+          : undefined,
+    }
+  }
+
   const nowIso = new Date().toISOString()
 
   return {
@@ -132,6 +217,11 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
       typeof record.modelUsed === 'string' && record.modelUsed.trim()
         ? record.modelUsed.trim()
         : undefined,
+    pretestQuestion,
+    pretestHints: pretestHints && pretestHints.length > 0 ? pretestHints : undefined,
+    modelingSteps:
+      modelingSteps && modelingSteps.length > 0 ? modelingSteps : undefined,
+    cognitiveJourney,
     personalNotes:
       typeof record.personalNotes === 'string' ? record.personalNotes : undefined,
   }

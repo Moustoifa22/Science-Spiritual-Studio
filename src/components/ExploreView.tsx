@@ -6,18 +6,23 @@ import {
   BookmarkCheck,
   BookmarkPlus,
   BookMarked,
+  Brain,
+  CheckCircle2,
+  ChevronRight,
   Compass,
   Eye,
   EyeOff,
   FlaskConical,
   Lightbulb,
   Loader2,
+  Lock,
   MessageSquare,
   PenTool,
   Send,
   Settings,
   Shuffle,
   Sparkles,
+  Unlock,
   Wrench,
 } from 'lucide-react'
 import { MENTOR_SYSTEM_PROMPT } from '../data/mentorPrompt'
@@ -27,6 +32,8 @@ import {
   STARTER_TOPICS,
 } from '../data/scienceTopics'
 import type {
+  CognitiveJourney,
+  CognitiveStep,
   ExplorationSession,
   ScienceDomainId,
   ScienceTopic,
@@ -34,12 +41,14 @@ import type {
 } from '../engine/sessionTypes'
 import {
   callGeminiChat,
+  evaluatePretestIntuition,
   generateExplorationSession,
 } from '../services/geminiService'
 import {
   isSessionSaved,
   saveSessionToLibrary,
 } from '../services/libraryService'
+import { CognitiveProgressBar } from './CognitiveProgressBar'
 import { MathMarkdown } from './MathMarkdown'
 
 export interface ExploreViewProps {
@@ -104,6 +113,14 @@ export function ExploreView({
   const [isSaved, setIsSaved] = useState(false)
   const [savedMessageCount, setSavedMessageCount] = useState(0)
 
+  // Sprint 11 — Pilier 1 : Pré-test & Dévoilement progressif
+  const [pretestInput, setPretestInput] = useState('')
+  const [isEvaluatingPretest, setIsEvaluatingPretest] = useState(false)
+  const [pretestError, setPretestError] = useState<string | null>(null)
+  const [showPretestHints, setShowPretestHints] = useState(false)
+  const [revealedModelingCount, setRevealedModelingCount] = useState(1)
+  const [showAllModeling, setShowAllModeling] = useState(false)
+
   // Socratic chat state
   const [chatInput, setChatInput] = useState('')
   const [isSendingChat, setIsSendingChat] = useState(false)
@@ -116,15 +133,172 @@ export function ExploreView({
     setShowSolution(false)
     setChatInput('')
     setChatError(null)
+    setPretestError(null)
+    setShowPretestHints(false)
     if (activeSession) {
       const alreadySaved = isSessionSaved(activeSession.id)
       setIsSaved(alreadySaved)
       setSavedMessageCount(alreadySaved ? activeSession.messages.length : 0)
+      setPretestInput(activeSession.cognitiveJourney?.pretest?.userAttempt ?? '')
+      const stepsLen = activeSession.modelingSteps?.length ?? 0
+      const step2Done = Boolean(
+        activeSession.cognitiveJourney?.completedSteps.includes(2),
+      )
+      setRevealedModelingCount(step2Done && stepsLen > 0 ? stepsLen : 1)
+      setShowAllModeling(step2Done)
     } else {
       setIsSaved(false)
       setSavedMessageCount(0)
+      setPretestInput('')
+      setRevealedModelingCount(1)
+      setShowAllModeling(false)
     }
   }, [activeSession?.id])
+
+  const updateCognitiveJourney = (
+    updater: (prev: CognitiveJourney) => CognitiveJourney,
+  ) => {
+    if (!activeSession) return
+    const base: CognitiveJourney = activeSession.cognitiveJourney ?? {
+      currentStep: activeSession.pretestQuestion ? 1 : 2,
+      completedSteps: [],
+      pretest: activeSession.pretestQuestion
+        ? {
+            question: activeSession.pretestQuestion,
+            hints: activeSession.pretestHints,
+            userAttempt: '',
+            feedback: '',
+          }
+        : undefined,
+      masteryScore: 0,
+    }
+    const nextJourney = updater(base)
+    const updatedSession: ExplorationSession = {
+      ...activeSession,
+      cognitiveJourney: nextJourney,
+    }
+    onSessionChange(updatedSession)
+    if (isSaved) {
+      saveSessionToLibrary(updatedSession)
+      onLibraryChanged?.()
+    }
+  }
+
+  const handleSubmitPretest = async () => {
+    if (!activeSession || isEvaluatingPretest) return
+    const question =
+      activeSession.pretestQuestion ||
+      activeSession.cognitiveJourney?.pretest?.question ||
+      ''
+    const trimmed = pretestInput.trim()
+    if (!trimmed) {
+      setPretestError('Écris au moins une phrase sur ton intuition avant de valider.')
+      return
+    }
+
+    setPretestError(null)
+    setIsEvaluatingPretest(true)
+    try {
+      const res = await evaluatePretestIntuition({
+        topicTitle: activeSession.title,
+        pretestQuestion: question,
+        userAttempt: trimmed,
+        phenomenonContext: activeSession.phenomenonMarkdown,
+      })
+
+      if (!res.ok || !res.text) {
+        setPretestError(
+          res.error || 'Impossible d’évaluer ton intuition pour le moment.',
+        )
+        return
+      }
+
+      const feedbackText = res.text
+      updateCognitiveJourney((prev) => {
+        const completed = Array.from(new Set([...prev.completedSteps, 1]))
+        const nextStep = Math.max(prev.currentStep, 2) as CognitiveStep
+        return {
+          ...prev,
+          currentStep: nextStep,
+          completedSteps: completed,
+          masteryScore: Math.max(prev.masteryScore ?? 0, 20),
+          pretest: {
+            question,
+            hints: activeSession.pretestHints ?? prev.pretest?.hints,
+            userAttempt: trimmed,
+            feedback: feedbackText,
+            completedAt: Date.now(),
+          },
+        }
+      })
+    } finally {
+      setIsEvaluatingPretest(false)
+    }
+  }
+
+  const handleUnlockPretestFallback = () => {
+    if (!activeSession) return
+    const hints =
+      activeSession.pretestHints ??
+      activeSession.cognitiveJourney?.pretest?.hints ??
+      []
+    if (hints.length > 0 && !showPretestHints) {
+      setShowPretestHints(true)
+      return
+    }
+    const question =
+      activeSession.pretestQuestion ||
+      activeSession.cognitiveJourney?.pretest?.question ||
+      ''
+    updateCognitiveJourney((prev) => {
+      const completed = Array.from(new Set([...prev.completedSteps, 1]))
+      const nextStep = Math.max(prev.currentStep, 2) as CognitiveStep
+      return {
+        ...prev,
+        currentStep: nextStep,
+        completedSteps: completed,
+        masteryScore: Math.max(prev.masteryScore ?? 0, 10),
+        pretest: {
+          question,
+          hints: hints.length > 0 ? hints : undefined,
+          userAttempt: pretestInput.trim() || '(Débloqué sans réponse)',
+          feedback:
+            prev.pretest?.feedback ||
+            'Cours débloqué ! Parcours les 3 blocs de modélisation ci-dessous pour bâtir ton intuition physique, puis teste-la dans l’Atelier.',
+          completedAt: Date.now(),
+        },
+      }
+    })
+  }
+
+  const handleAdvanceModelingStep = () => {
+    const total = activeSession?.modelingSteps?.length ?? 0
+    if (total === 0) return
+    const nextCount = Math.min(total, revealedModelingCount + 1)
+    setRevealedModelingCount(nextCount)
+    if (nextCount >= total) {
+      updateCognitiveJourney((prev) => ({
+        ...prev,
+        currentStep: Math.max(prev.currentStep, 3) as CognitiveStep,
+        completedSteps: Array.from(new Set([...prev.completedSteps, 2])),
+        masteryScore: Math.max(prev.masteryScore ?? 0, 40),
+      }))
+    }
+  }
+
+  const handleToggleShowAllModeling = () => {
+    const next = !showAllModeling
+    setShowAllModeling(next)
+    if (next && activeSession?.modelingSteps?.length) {
+      setRevealedModelingCount(activeSession.modelingSteps.length)
+      updateCognitiveJourney((prev) => ({
+        ...prev,
+        currentStep: Math.max(prev.currentStep, 3) as CognitiveStep,
+        completedSteps: Array.from(new Set([...prev.completedSteps, 2])),
+        masteryScore: Math.max(prev.masteryScore ?? 0, 40),
+      }))
+    }
+  }
 
   const handleSaveToLibrary = () => {
     if (!activeSession) return
@@ -250,6 +424,31 @@ export function ExploreView({
   // =========================================================================
   if (activeSession) {
     const domainMeta = getDomainMeta(activeSession.domain)
+    const pretestQuestion =
+      activeSession.pretestQuestion ||
+      activeSession.cognitiveJourney?.pretest?.question ||
+      ''
+    const pretestHints =
+      activeSession.pretestHints ??
+      activeSession.cognitiveJourney?.pretest?.hints ??
+      []
+    const pretestFeedback = activeSession.cognitiveJourney?.pretest?.feedback ?? ''
+    const hasPretest = Boolean(pretestQuestion)
+    const pretestCompleted = Boolean(
+      !hasPretest ||
+        activeSession.cognitiveJourney?.completedSteps.includes(1) ||
+        activeSession.cognitiveJourney?.pretest?.completedAt,
+    )
+    const isCourseLocked = hasPretest && !pretestCompleted
+    const modelingSteps =
+      activeSession.modelingSteps && activeSession.modelingSteps.length > 0
+        ? activeSession.modelingSteps
+        : null
+    const visibleModelingSteps = modelingSteps
+      ? showAllModeling
+        ? modelingSteps
+        : modelingSteps.slice(0, revealedModelingCount)
+      : []
 
     return (
       <div className="mx-auto max-w-4xl space-y-6">
@@ -311,136 +510,343 @@ export function ExploreView({
               )}
             </button>
           </div>
+
+          {/* Barre de progression cognitive 5 étapes */}
+          <CognitiveProgressBar journey={activeSession.cognitiveJourney} />
         </header>
 
-        {/* Carte 1 — Phénomène, Lois & Exemples */}
-        <section className="rounded-2xl border border-white/10 bg-[#131A26] p-5 sm:p-6 md:p-7">
-          <div className="mb-4 flex items-center gap-2.5 border-b border-white/10 pb-3.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-sky-400/20 bg-sky-400/10 text-sky-300">
-              <FlaskConical className="h-4 w-4" />
-            </div>
-            <div>
-              <p className="text-[11px] font-medium tracking-wider text-sky-300 uppercase">
-                Approche scientifique
-              </p>
-              <h2 className="text-base font-semibold text-slate-100">
-                Phénomène, Lois &amp; Exemples
-              </h2>
-            </div>
-          </div>
-
-          <MathMarkdown content={activeSession.phenomenonMarkdown} />
-        </section>
-
-        {/* Carte 2 — Contemplation (Tafakkur) */}
-        <section className="rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-[#131A26] via-[#131D27] to-[#171C24] p-5 sm:p-6 md:p-7">
-          <div className="mb-4 flex items-center gap-2.5 border-b border-emerald-400/15 pb-3.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-amber-300">
-              <Sparkles className="h-4 w-4" />
-            </div>
-            <div>
-              <p className="text-[11px] font-medium tracking-wider text-amber-300 uppercase">
-                Tafakkur
-              </p>
-              <h2 className="text-base font-semibold text-slate-100">
-                Contemplation &amp; Ordre de la Création
-              </h2>
-            </div>
-          </div>
-
-          <MathMarkdown content={activeSession.contemplationMarkdown} />
-        </section>
-
-        {/* Carte 3 — Défi de Démonstration */}
-        <section className="rounded-2xl border border-amber-400/20 bg-[#131A26] p-5 sm:p-6 md:p-7">
-          <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-white/10 pb-4">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-amber-300">
-                <BookMarked className="h-4 w-4" />
+        {/* Étape 1 — Pré-test d'intuition (Effet de pré-test) */}
+        {hasPretest && (
+          <section className="rounded-2xl border border-emerald-400/30 bg-gradient-to-br from-[#131D26] via-[#131A26] to-[#111824] p-5 sm:p-6 md:p-7">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3.5">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-400/30 bg-emerald-500/15 text-emerald-300">
+                  <Brain className="h-4 w-4" />
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium tracking-wider text-emerald-300 uppercase">
+                    Étape 1 · Effet de pré-test
+                  </p>
+                  <h2 className="text-base font-semibold text-slate-100">
+                    Active ton intuition avant la modélisation
+                  </h2>
+                </div>
               </div>
-              <div>
-                <p className="text-[11px] font-medium tracking-wider text-amber-300 uppercase">
-                  Défi de démonstration
+
+              {pretestCompleted && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Intuition validée
+                </span>
+              )}
+            </div>
+
+            <div className="mb-4 rounded-xl border border-white/10 bg-[#0B0F17]/75 p-4 text-sm leading-relaxed text-slate-100">
+              <MathMarkdown content={pretestQuestion} />
+            </div>
+
+            {showPretestHints && pretestHints.length > 0 && (
+              <div className="mb-4 rounded-xl border border-amber-400/25 bg-amber-400/5 p-3.5">
+                <p className="mb-1.5 text-[11px] font-semibold tracking-wide text-amber-300 uppercase">
+                  Pistes d&apos;intuition
                 </p>
-                <h2 className="text-base font-semibold text-slate-100">
-                  {activeSession.challenge.title}
-                </h2>
-              </div>
-            </div>
-
-            {activeSession.challenge.toolsNeeded.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Wrench className="mr-0.5 h-3.5 w-3.5 text-slate-500" />
-                {activeSession.challenge.toolsNeeded.map((tool) => (
-                  <span
-                    key={tool}
-                    className="rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-0.5 text-xs text-slate-300"
-                  >
-                    {tool}
-                  </span>
-                ))}
+                <ul className="space-y-1 text-xs leading-relaxed text-amber-100/90">
+                  {pretestHints.map((hint) => (
+                    <li key={hint}>• {hint}</li>
+                  ))}
+                </ul>
               </div>
             )}
-          </div>
 
-          <MathMarkdown content={activeSession.challenge.statementMarkdown} />
+            <div className="space-y-3">
+              <label htmlFor="pretest-intuition-input" className="sr-only">
+                Ton intuition physique
+              </label>
+              <textarea
+                id="pretest-intuition-input"
+                rows={2}
+                value={pretestInput}
+                onChange={(e) => setPretestInput(e.target.value)}
+                disabled={isEvaluatingPretest}
+                placeholder="À ton avis, que se passe-t-il physiquement et pourquoi ? (Pas besoin d'équation, teste juste ton intuition…)"
+                className="w-full resize-none rounded-xl border border-white/10 bg-[#0B0F17] px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/60 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none disabled:opacity-60"
+              />
 
-          {/* Boutons progressifs + pont vers l'Atelier */}
-          <div className="mt-5 flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setShowHint((prev) => !prev)}
-              className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400/35 hover:text-amber-200"
-            >
-              <Lightbulb className="h-3.5 w-3.5 text-amber-300" />
-              {showHint ? "Masquer l'indice" : 'Afficher un indice'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowSolution((prev) => !prev)}
-              className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-400/35 hover:text-emerald-200"
-            >
-              {showSolution ? (
-                <EyeOff className="h-3.5 w-3.5 text-slate-400" />
-              ) : (
-                <Eye className="h-3.5 w-3.5 text-emerald-400" />
+              {pretestError && (
+                <div className="flex items-start gap-2 rounded-xl border border-rose-400/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <span>{pretestError}</span>
+                </div>
               )}
-              {showSolution
-                ? 'Masquer la démonstration'
-                : 'Révéler la démonstration complète'}
-            </button>
 
-            <button
-              type="button"
-              onClick={() => onOpenInAtelier(activeSession)}
-              className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 active:scale-[0.99] sm:ml-auto"
-            >
-              <PenTool className="h-3.5 w-3.5" />
-              Résoudre dans l&apos;Atelier stylet →
-            </button>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="button"
+                  disabled={isEvaluatingPretest || !pretestInput.trim()}
+                  onClick={() => void handleSubmitPretest()}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isEvaluatingPretest ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Analyse de ton intuition…
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {pretestCompleted ? 'Re-tester mon intuition' : 'Tester mon intuition'}
+                    </>
+                  )}
+                </button>
+
+                {!pretestCompleted && (
+                  <button
+                    type="button"
+                    onClick={handleUnlockPretestFallback}
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-400 underline decoration-slate-600 underline-offset-4 transition-colors hover:text-amber-300 hover:decoration-amber-400/60"
+                  >
+                    <Unlock className="h-3.5 w-3.5" />
+                    {pretestHints.length > 0 && !showPretestHints
+                      ? 'Je sèche complètement → voir un indice'
+                      : 'Je sèche complètement → débloquer le cours'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {pretestFeedback && (
+              <div className="mt-4 rounded-xl border border-emerald-400/25 bg-emerald-500/10 p-4">
+                <p className="mb-1.5 text-[11px] font-semibold tracking-wide text-emerald-300 uppercase">
+                  Retour du Mentor sur ton intuition
+                </p>
+                <MathMarkdown content={pretestFeedback} />
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Contenu de l'étape 2+ (verrouillé tant que le pré-test n'est pas tenté/débloqué) */}
+        <div className="relative space-y-6">
+          {isCourseLocked && (
+            <div className="sticky top-20 z-20 flex flex-col items-center justify-center rounded-2xl border border-amber-400/30 bg-[#0B0F17]/95 p-5 text-center shadow-2xl backdrop-blur-md">
+              <div className="mb-2.5 flex h-10 w-10 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+                <Lock className="h-5 w-5" />
+              </div>
+              <p className="text-sm font-semibold text-slate-100">
+                Modélisation verrouillée jusqu&apos;à ton intuition
+              </p>
+              <p className="mt-1 max-w-md text-xs text-slate-400">
+                Formule d&apos;abord une réponse au pré-test ci-dessus : chercher avant de
+                lire ancre durablement la compréhension physique.
+              </p>
+            </div>
+          )}
+
+          <div
+            className={
+              isCourseLocked
+                ? 'pointer-events-none select-none space-y-6 opacity-35 blur-[4px] transition-all'
+                : 'space-y-6 transition-all'
+            }
+          >
+            {/* Carte 2 — Modélisation progressive (ou phénomène classique rétrocompatible) */}
+            <section className="rounded-2xl border border-white/10 bg-[#131A26] p-5 sm:p-6 md:p-7">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3.5">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-sky-400/20 bg-sky-400/10 text-sky-300">
+                    <FlaskConical className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium tracking-wider text-sky-300 uppercase">
+                      Étape 2 · Approche scientifique
+                    </p>
+                    <h2 className="text-base font-semibold text-slate-100">
+                      {modelingSteps
+                        ? 'Modélisation progressive'
+                        : 'Phénomène, Lois & Exemples'}
+                    </h2>
+                  </div>
+                </div>
+
+                {modelingSteps && modelingSteps.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={handleToggleShowAllModeling}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-sky-400/35 hover:text-sky-200"
+                  >
+                    {showAllModeling ? (
+                      <>
+                        <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+                        Mode pas à pas
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="h-3.5 w-3.5 text-sky-300" />
+                        Tout afficher
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {modelingSteps ? (
+                <div className="space-y-4">
+                  {visibleModelingSteps.map((block, idx) => (
+                    <div
+                      key={block.title}
+                      className="rounded-xl border border-white/8 bg-[#0B0F17]/60 p-4 sm:p-5"
+                    >
+                      <div className="mb-2.5 flex items-center gap-2">
+                        <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-sky-400/15 text-[11px] font-semibold text-sky-300">
+                          {idx + 1}
+                        </span>
+                        <h3 className="text-sm font-semibold text-slate-100">
+                          {block.title.replace(/^\d+\.\s*/, '')}
+                        </h3>
+                      </div>
+                      <MathMarkdown content={block.markdown} />
+                    </div>
+                  ))}
+
+                  {!showAllModeling && revealedModelingCount < modelingSteps.length ? (
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      <span className="text-xs text-slate-500">
+                        Bloc {revealedModelingCount} / {modelingSteps.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleAdvanceModelingStep}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-200 transition-colors hover:bg-sky-500/25"
+                      >
+                        J&apos;ai compris, étape suivante
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 pt-1 text-xs font-medium text-emerald-300">
+                      <CheckCircle2 className="h-4 w-4" />
+                      Modélisation complète débloquée — passe au défi dans l&apos;Atelier !
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <MathMarkdown content={activeSession.phenomenonMarkdown} />
+              )}
+            </section>
+
+            {/* Carte 3 — Contemplation (Tafakkur) */}
+            <section className="rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-[#131A26] via-[#131D27] to-[#171C24] p-5 sm:p-6 md:p-7">
+              <div className="mb-4 flex items-center gap-2.5 border-b border-emerald-400/15 pb-3.5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-amber-300">
+                  <Sparkles className="h-4 w-4" />
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium tracking-wider text-amber-300 uppercase">
+                    Tafakkur
+                  </p>
+                  <h2 className="text-base font-semibold text-slate-100">
+                    Contemplation &amp; Ordre de la Création
+                  </h2>
+                </div>
+              </div>
+
+              <MathMarkdown content={activeSession.contemplationMarkdown} />
+            </section>
+
+            {/* Carte 4 — Défi de Démonstration */}
+            <section className="rounded-2xl border border-amber-400/20 bg-[#131A26] p-5 sm:p-6 md:p-7">
+              <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-white/10 pb-4">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/25 bg-amber-400/10 text-amber-300">
+                    <BookMarked className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium tracking-wider text-amber-300 uppercase">
+                      Étape 3 · Défi de démonstration
+                    </p>
+                    <h2 className="text-base font-semibold text-slate-100">
+                      {activeSession.challenge.title}
+                    </h2>
+                  </div>
+                </div>
+
+                {activeSession.challenge.toolsNeeded.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Wrench className="mr-0.5 h-3.5 w-3.5 text-slate-500" />
+                    {activeSession.challenge.toolsNeeded.map((tool) => (
+                      <span
+                        key={tool}
+                        className="rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-0.5 text-xs text-slate-300"
+                      >
+                        {tool}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <MathMarkdown content={activeSession.challenge.statementMarkdown} />
+
+              {/* Boutons progressifs + pont vers l'Atelier */}
+              <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowHint((prev) => !prev)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400/35 hover:text-amber-200"
+                >
+                  <Lightbulb className="h-3.5 w-3.5 text-amber-300" />
+                  {showHint ? "Masquer l'indice" : 'Afficher un indice'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowSolution((prev) => !prev)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-400/35 hover:text-emerald-200"
+                >
+                  {showSolution ? (
+                    <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5 text-emerald-400" />
+                  )}
+                  {showSolution
+                    ? 'Masquer la démonstration'
+                    : 'Révéler la démonstration complète'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onOpenInAtelier(activeSession)}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 active:scale-[0.99] sm:ml-auto"
+                >
+                  <PenTool className="h-3.5 w-3.5" />
+                  {activeSession.cognitiveJourney?.linkedPageId
+                    ? "Ouvrir la page Atelier liée →"
+                    : "Résoudre dans l'Atelier stylet →"}
+                </button>
+              </div>
+
+              {/* Indice progressif */}
+              {showHint && (
+                <div className="mt-4 rounded-xl border border-amber-400/25 bg-amber-400/5 p-4">
+                  <p className="mb-2 text-xs font-semibold tracking-wide text-amber-300 uppercase">
+                    Indice méthodologique
+                  </p>
+                  <MathMarkdown content={activeSession.challenge.hintMarkdown} />
+                </div>
+              )}
+
+              {/* Démonstration complète (masquée par défaut) */}
+              {showSolution && (
+                <div className="mt-4 rounded-xl border border-emerald-400/25 bg-[#0B0F17]/80 p-4 sm:p-5">
+                  <p className="mb-2.5 text-xs font-semibold tracking-wide text-emerald-300 uppercase">
+                    Démonstration complète
+                  </p>
+                  <MathMarkdown content={activeSession.challenge.fullSolutionMarkdown} />
+                </div>
+              )}
+            </section>
           </div>
-
-          {/* Indice progressif */}
-          {showHint && (
-            <div className="mt-4 rounded-xl border border-amber-400/25 bg-amber-400/5 p-4">
-              <p className="mb-2 text-xs font-semibold tracking-wide text-amber-300 uppercase">
-                Indice méthodologique
-              </p>
-              <MathMarkdown content={activeSession.challenge.hintMarkdown} />
-            </div>
-          )}
-
-          {/* Démonstration complète (masquée par défaut) */}
-          {showSolution && (
-            <div className="mt-4 rounded-xl border border-emerald-400/25 bg-[#0B0F17]/80 p-4 sm:p-5">
-              <p className="mb-2.5 text-xs font-semibold tracking-wide text-emerald-300 uppercase">
-                Démonstration complète
-              </p>
-              <MathMarkdown content={activeSession.challenge.fullSolutionMarkdown} />
-            </div>
-          )}
-        </section>
+        </div>
 
         {/* Carte 4 — Discuter avec le Mentor (Socratique) */}
         <section className="rounded-2xl border border-white/10 bg-[#131A26] p-5 sm:p-6 md:p-7">
