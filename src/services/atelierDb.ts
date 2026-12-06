@@ -254,6 +254,87 @@ export async function deletePage(pageId: string): Promise<AtelierPage[]> {
   return listPages(notebookId)
 }
 
+function buildPdfAtelierPage(
+  notebookId: string,
+  order: number,
+  pdfImg: { dataUrl: string; width: number; height: number },
+  now: number,
+): AtelierPage {
+  const maxWorldWidth = 820
+  const ratio = pdfImg.width > maxWorldWidth ? maxWorldWidth / pdfImg.width : 1
+  const worldW = Math.max(200, Math.round(pdfImg.width * ratio))
+  const worldH = Math.max(200, Math.round(pdfImg.height * ratio))
+
+  return {
+    id: createId('pg'),
+    notebookId,
+    order,
+    title: `Page ${order + 1}`,
+    background: 'blank',
+    paperColor: 'white',
+    strokes: [],
+    images: [
+      {
+        id: createId('img'),
+        src: pdfImg.dataUrl,
+        x: 24,
+        y: 24,
+        width: worldW,
+        height: worldH,
+        locked: true,
+      },
+    ],
+    backgroundImage: null,
+    updatedAt: now,
+  }
+}
+
+export async function createNotebookFromPdf(
+  title: string,
+  pdfPages: Array<{ dataUrl: string; width: number; height: number }>,
+  color: string = NOTEBOOK_COLORS[1],
+): Promise<{ notebook: AtelierNotebook; pages: AtelierPage[] }> {
+  const now = Date.now()
+  const notebook: AtelierNotebook = {
+    id: createId('nb'),
+    title: title.trim() || 'Cours PDF',
+    color,
+    createdAt: now,
+    updatedAt: now,
+  }
+
+  const createdPages = pdfPages.map((img, index) =>
+    buildPdfAtelierPage(notebook.id, index, img, now),
+  )
+
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    await atelierDb.notebooks.add(notebook)
+    await atelierDb.pages.bulkAdd(createdPages)
+  })
+
+  return { notebook, pages: createdPages }
+}
+
+export async function appendPdfPagesToNotebook(
+  notebookId: string,
+  pdfPages: Array<{ dataUrl: string; width: number; height: number }>,
+): Promise<AtelierPage[]> {
+  const existing = await listPages(notebookId)
+  const startOrder = existing.length
+  const now = Date.now()
+
+  const newPages = pdfPages.map((img, index) =>
+    buildPdfAtelierPage(notebookId, startOrder + index, img, now),
+  )
+
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    await atelierDb.pages.bulkAdd(newPages)
+    await atelierDb.notebooks.update(notebookId, { updatedAt: now })
+  })
+
+  return [...existing, ...newPages]
+}
+
 export async function initAtelierDb(): Promise<{
   notebooks: AtelierNotebook[]
   activeNotebook: AtelierNotebook

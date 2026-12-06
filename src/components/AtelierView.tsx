@@ -15,6 +15,8 @@ import {
   Copy,
   DraftingCompass,
   Eraser,
+  FileDown,
+  FileUp,
   FolderOpen,
   FolderPlus,
   Grid2x2,
@@ -45,7 +47,9 @@ import {
 import { compressImageToDataUrl } from '../engine/geometryTools'
 import type { ExplorationSession } from '../engine/sessionTypes'
 import {
+  appendPdfPagesToNotebook,
   createNotebook,
+  createNotebookFromPdf,
   createPage,
   deleteNotebook,
   deletePage,
@@ -67,6 +71,7 @@ import {
   getApiKey,
   type VisionActionMode,
 } from '../services/geminiService'
+import { exportPagesToPdf, importPdfToPages } from '../services/pdfService'
 import {
   ColorSlotsControl,
   loadSavedPalette,
@@ -161,8 +166,11 @@ export function AtelierView({
 }: AtelierViewProps) {
   const whiteboardRef = useRef<WhiteboardCanvasHandle | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const pdfInputRef = useRef<HTMLInputElement | null>(null)
+  const pdfImportTargetRef = useRef<'new-notebook' | 'append-active'>('new-notebook')
   const paperMenuRef = useRef<HTMLDivElement | null>(null)
   const shapeMenuRef = useRef<HTMLDivElement | null>(null)
+  const pdfMenuRef = useRef<HTMLDivElement | null>(null)
 
   // Context banner state
   const [isContextExpanded, setIsContextExpanded] = useState(
@@ -176,6 +184,8 @@ export function AtelierView({
   const [isMentorDrawerOpen, setIsMentorDrawerOpen] = useState(false)
   const [isShapeMenuOpen, setIsShapeMenuOpen] = useState(false)
   const [isPaperMenuOpen, setIsPaperMenuOpen] = useState(false)
+  const [isPdfMenuOpen, setIsPdfMenuOpen] = useState(false)
+  const [pdfStatus, setPdfStatus] = useState<string | null>(null)
 
   // Dexie Notebooks & Multi-page state
   const [dbReady, setDbReady] = useState(false)
@@ -260,7 +270,7 @@ export function AtelierView({
 
   // Close popovers on outside click
   useEffect(() => {
-    if (!isPaperMenuOpen && !isShapeMenuOpen) return
+    if (!isPaperMenuOpen && !isShapeMenuOpen && !isPdfMenuOpen) return
     const handleOutside = (event: PointerEvent) => {
       const target = event.target as Node
       if (isPaperMenuOpen && paperMenuRef.current && !paperMenuRef.current.contains(target)) {
@@ -269,10 +279,13 @@ export function AtelierView({
       if (isShapeMenuOpen && shapeMenuRef.current && !shapeMenuRef.current.contains(target)) {
         setIsShapeMenuOpen(false)
       }
+      if (isPdfMenuOpen && pdfMenuRef.current && !pdfMenuRef.current.contains(target)) {
+        setIsPdfMenuOpen(false)
+      }
     }
     window.addEventListener('pointerdown', handleOutside)
     return () => window.removeEventListener('pointerdown', handleOutside)
-  }, [isPaperMenuOpen, isShapeMenuOpen])
+  }, [isPaperMenuOpen, isShapeMenuOpen, isPdfMenuOpen])
 
   const toggleFullscreenWithBrowser = useCallback(
     (forceNext?: boolean) => {
@@ -654,6 +667,101 @@ export function AtelierView({
     }
 
     void insertImageBlobOnCanvas(file)
+  }
+
+  const triggerPdfImport = (target: 'new-notebook' | 'append-active') => {
+    pdfImportTargetRef.current = target
+    setIsPdfMenuOpen(false)
+    pdfInputRef.current?.click()
+  }
+
+  const handlePdfFileChange = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+
+    setAnalysisError(null)
+    setPdfStatus('Lecture du fichier PDF…')
+    try {
+      await flushPendingSave()
+      const renderedPages = await importPdfToPages(file, (cur, total) => {
+        setPdfStatus(`Importation page ${cur} / ${total}…`)
+      })
+
+      if (renderedPages.length === 0) {
+        setAnalysisError('Ce fichier PDF ne contient aucune page lisible.')
+        return
+      }
+
+      if (pdfImportTargetRef.current === 'new-notebook' || !activeNotebookId) {
+        const cleanTitle = file.name.replace(/\.pdf$/i, '').trim() || 'Cours PDF'
+        const { notebook, pages: createdPages } = await createNotebookFromPdf(
+          cleanTitle,
+          renderedPages,
+          NOTEBOOK_COLORS[1],
+        )
+        setNotebooks((prev) => [...prev, notebook])
+        setActiveNotebookId(notebook.id)
+        setPages(createdPages)
+        if (createdPages[0]) {
+          setActivePageId(createdPages[0].id)
+          syncPageAppearance(createdPages[0])
+        }
+      } else {
+        const prevCount = pages.length
+        const updatedPages = await appendPdfPagesToNotebook(
+          activeNotebookId,
+          renderedPages,
+        )
+        setPages(updatedPages)
+        const firstNew = updatedPages[prevCount] ?? updatedPages[0]
+        if (firstNew) {
+          setActivePageId(firstNew.id)
+          syncPageAppearance(firstNew)
+        }
+      }
+    } catch (err) {
+      console.error('[Tafakkur Lab] Erreur import PDF:', err)
+      setAnalysisError(
+        "Impossible d'importer ce PDF. Vérifiez qu'il n'est pas protégé par mot de passe ou corrompu.",
+      )
+    } finally {
+      setPdfStatus(null)
+    }
+  }
+
+  const handleExportPdf = async (scope: 'current' | 'notebook') => {
+    setIsPdfMenuOpen(false)
+    if (!activePage || !activeNotebook) return
+
+    setAnalysisError(null)
+    setPdfStatus('Préparation du PDF…')
+    try {
+      await flushPendingSave()
+      const freshPages = await listPages(activeNotebook.id)
+      const targetPages =
+        scope === 'current'
+          ? freshPages.filter((p) => p.id === activePage.id)
+          : freshPages
+
+      if (targetPages.length === 0) return
+
+      const exportTitle =
+        scope === 'current'
+          ? `${activeNotebook.title}_Page_${activePageIndex + 1}`
+          : activeNotebook.title
+
+      await exportPagesToPdf(exportTitle, targetPages, (cur, total) => {
+        setPdfStatus(`Exportation PDF : page ${cur} / ${total}…`)
+      })
+    } catch (err) {
+      console.error('[Tafakkur Lab] Erreur export PDF:', err)
+      setAnalysisError("Erreur lors de la génération du fichier PDF.")
+    } finally {
+      setPdfStatus(null)
+    }
   }
 
   const runVisionAnalysis = async (options: {
@@ -1587,8 +1695,88 @@ export function AtelierView({
               <Maximize2 className="h-3.5 w-3.5" />
               <span>Plein écran</span>
             </button>
+
+            {/* Menu PDF : Importer / Exporter */}
+            <input
+              ref={pdfInputRef}
+              type="file"
+              accept="application/pdf,.pdf"
+              onChange={(e) => void handlePdfFileChange(e)}
+              className="hidden"
+            />
+            <div ref={pdfMenuRef} className="relative">
+              <button
+                type="button"
+                disabled={!dbReady || Boolean(pdfStatus)}
+                onClick={() => setIsPdfMenuOpen((prev) => !prev)}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                  isPdfMenuOpen
+                    ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
+                    : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-sky-400/35 hover:text-sky-200'
+                }`}
+              >
+                <FileUp className="h-3.5 w-3.5 text-sky-300" />
+                <span>PDF</span>
+                <ChevronDown className="h-3 w-3 opacity-70" />
+              </button>
+
+              {isPdfMenuOpen && (
+                <div className="absolute top-10 right-0 z-50 w-60 rounded-2xl border border-white/15 bg-[#0E1420] p-2 shadow-2xl backdrop-blur-md">
+                  <p className="px-2 py-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                    Importer un cours / TD
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => triggerPdfImport('new-notebook')}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/5"
+                  >
+                    <FileUp className="h-3.5 w-3.5 text-sky-300" />
+                    <span>Nouveau cahier depuis un PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerPdfImport('append-active')}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/5"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-emerald-300" />
+                    <span>Ajouter au cahier actif</span>
+                  </button>
+
+                  <p className="mt-1.5 border-t border-white/10 px-2 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                    Exporter en PDF
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportPdf('current')}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/5"
+                  >
+                    <FileDown className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Page actuelle (.pdf)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportPdf('notebook')}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/5"
+                  >
+                    <FileDown className="h-3.5 w-3.5 text-emerald-300" />
+                    <span>Tout le cahier ({pages.length} p.)</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
+
+        {/* Barre de progression Import / Export PDF */}
+        {pdfStatus && (
+          <div
+            role="status"
+            className="flex items-center gap-2.5 border-t border-sky-400/20 bg-sky-500/10 px-4 py-2 text-xs font-medium text-sky-200"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
+            <span>{pdfStatus}</span>
+          </div>
+        )}
 
         {/* Tiroir repliable de gestion des cahiers */}
         {isNotebooksOpen && (
