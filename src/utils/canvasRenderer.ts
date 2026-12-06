@@ -414,6 +414,7 @@ export interface RenderPageOptions {
   format?: 'png' | 'jpeg'
   maxDimension?: number
   targetScale?: number
+  jpegQuality?: number
 }
 
 export async function renderAtelierPageToDataUrl(
@@ -488,7 +489,7 @@ export async function renderAtelierPageToDataUrl(
   const usePng = (options.format ?? 'png') === 'png'
   const dataUrl = usePng
     ? canvas.toDataURL('image/png')
-    : canvas.toDataURL('image/jpeg', 0.96)
+    : canvas.toDataURL('image/jpeg', options.jpegQuality ?? 0.96)
   const finalW = canvas.width
   const finalH = canvas.height
 

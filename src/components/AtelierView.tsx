@@ -33,6 +33,7 @@ import {
   Pencil,
   PenTool,
   Plus,
+  Radio,
   Redo2,
   Ruler,
   Settings,
@@ -44,8 +45,10 @@ import {
   Undo2,
   X,
 } from 'lucide-react'
+import { useLiveMentor } from '../context/LiveMentorContext'
 import { compressImageToDataUrl } from '../engine/geometryTools'
 import type { ExplorationSession } from '../engine/sessionTypes'
+import { renderAtelierPageToDataUrl } from '../utils/canvasRenderer'
 import {
   appendPdfPagesToNotebook,
   createNotebook,
@@ -261,6 +264,13 @@ export function AtelierView({
 
   const hasApiKey = Boolean(getApiKey())
   const usingChallenge = Boolean(activeSession) && !isFreeMode
+  const {
+    status: liveStatus,
+    openDock: openLiveDock,
+    registerCanvasSnapshotProvider,
+    notifyCanvasUpdated,
+  } = useLiveMentor()
+  const isLiveActive = liveStatus === 'connected' || liveStatus === 'connecting'
   const isHighlighterTool = tool === 'highlighter'
   const activeColor = isHighlighterTool
     ? highlighterSlots[highlighterSlotIndex]
@@ -542,9 +552,40 @@ export function AtelierView({
     (nextStrokes: VectorStroke[]) => {
       if (!activePageId) return
       schedulePageSave(activePageId, { strokes: nextStrokes })
+      notifyCanvasUpdated()
     },
-    [activePageId, schedulePageSave],
+    [activePageId, notifyCanvasUpdated, schedulePageSave],
   )
+
+  const activePageRef = useRef<AtelierPage | null>(null)
+  useEffect(() => {
+    activePageRef.current = activePage
+  }, [activePage])
+
+  // Register lightweight JPEG (max 1024px, q 0.7) canvas snapshot provider for Live Mentor
+  useEffect(() => {
+    registerCanvasSnapshotProvider(async () => {
+      const page = activePageRef.current
+      if (!page) return null
+      const liveStrokes = whiteboardRef.current?.getStrokes() ?? page.strokes
+      const rendered = await renderAtelierPageToDataUrl(
+        {
+          ...page,
+          strokes: liveStrokes,
+          background,
+          paperColor,
+        },
+        {
+          format: 'jpeg',
+          maxDimension: 1024,
+          targetScale: 1.5,
+          jpegQuality: 0.7,
+        },
+      )
+      return rendered.dataUrl
+    })
+    return () => registerCanvasSnapshotProvider(null)
+  }, [background, paperColor, registerCanvasSnapshotProvider])
 
   const handleImagesChange = useCallback(
     (nextImages: CanvasImage[]) => {
@@ -1544,6 +1585,24 @@ export function AtelierView({
                     <Sparkles className="h-3.5 w-3.5" />
                   )}
                   <span>Analyser</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openLiveDock(true)}
+                  title="Ouvrir le Mentor Live vocal"
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                    isLiveActive
+                      ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-emerald-400/35 hover:text-emerald-200'
+                  }`}
+                >
+                  <Radio
+                    className={`h-3.5 w-3.5 ${
+                      isLiveActive ? 'animate-pulse text-emerald-400' : 'text-emerald-400'
+                    }`}
+                  />
+                  <span>Live</span>
                 </button>
 
                 <button

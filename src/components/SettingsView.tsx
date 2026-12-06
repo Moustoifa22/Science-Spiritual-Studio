@@ -6,6 +6,7 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  Radio,
   Save,
   ShieldCheck,
   Trash2,
@@ -22,6 +23,11 @@ import {
   testGeminiConnection,
   type GeminiConnectionTestResult,
 } from '../services/geminiService'
+import {
+  getLiveModel,
+  LIVE_MODEL_SUGGESTIONS,
+  saveLiveModel,
+} from '../services/geminiLiveService'
 
 export interface SettingsViewProps {
   onApiKeyChange?: () => void
@@ -45,6 +51,8 @@ export function SettingsView({ onApiKeyChange }: SettingsViewProps) {
   const [hasSavedKey, setHasSavedKey] = useState<boolean>(() => Boolean(getApiKey()))
   const [showKey, setShowKey] = useState(false)
   const [selectedModel, setSelectedModel] = useState<string>(() => getSelectedModel())
+  const [liveModel, setLiveModel] = useState<string>(() => getLiveModel())
+  const [liveModelNotice, setLiveModelNotice] = useState<string | null>(null)
   const [saveNotice, setSaveNotice] = useState<string | null>(null)
   const [isTesting, setIsTesting] = useState(false)
   const [testResult, setTestResult] = useState<GeminiConnectionTestResult | null>(null)
@@ -78,6 +86,14 @@ export function SettingsView({ onApiKeyChange }: SettingsViewProps) {
     setSelectedModel(model)
     saveSelectedModel(model)
     setTestResult(null)
+  }
+
+  const handleSaveLiveModel = (nextModel?: string) => {
+    const value = (nextModel ?? liveModel).trim()
+    setLiveModel(value)
+    saveLiveModel(value)
+    setLiveModelNotice('Modèle Live enregistré.')
+    window.setTimeout(() => setLiveModelNotice(null), 2200)
   }
 
   const handleTestConnection = async () => {
@@ -251,6 +267,61 @@ export function SettingsView({ onApiKeyChange }: SettingsViewProps) {
                   )}
                 </div>
               ))}
+            </div>
+          </div>
+
+          {/* Modèle Live (Voix temps réel) */}
+          <div className="border-t border-white/10 pt-4">
+            <div className="mb-2 flex items-center gap-2">
+              <Radio className="h-4 w-4 text-emerald-400" />
+              <label
+                htmlFor="gemini-live-model-input"
+                className="text-xs font-medium text-slate-200"
+              >
+                Modèle Live (Mentor vocal temps réel)
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                id="gemini-live-model-input"
+                type="text"
+                value={liveModel}
+                onChange={(e) => setLiveModel(e.target.value)}
+                onBlur={() => handleSaveLiveModel()}
+                placeholder="gemini-3.8-live"
+                spellCheck={false}
+                className="min-w-[220px] flex-1 rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/60 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => handleSaveLiveModel()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/25"
+              >
+                <Save className="h-3.5 w-3.5" />
+                Enregistrer
+              </button>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-slate-500">Suggestions :</span>
+              {LIVE_MODEL_SUGGESTIONS.map((suggestion) => (
+                <button
+                  key={suggestion}
+                  type="button"
+                  onClick={() => handleSaveLiveModel(suggestion)}
+                  className={`rounded-lg border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                    liveModel === suggestion
+                      ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                      : 'border-white/10 bg-white/5 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {suggestion}
+                </button>
+              ))}
+              {liveModelNotice && (
+                <span className="ml-1 text-[11px] text-emerald-300">
+                  {liveModelNotice}
+                </span>
+              )}
             </div>
           </div>
         </div>

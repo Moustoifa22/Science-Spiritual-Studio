@@ -1,0 +1,477 @@
+import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai'
+import { getApiKey } from './geminiService'
+
+const LIVE_MODEL_STORAGE_KEY = 'tafakkur_gemini_live_model_v1'
+export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live'
+
+export const LIVE_MODEL_SUGGESTIONS = [
+  'gemini-3.8-live',
+  'gemini-3.5-flash-live',
+  'gemini-2.5-flash-native-audio-preview-12-2025',
+] as const
+
+export function getLiveModel(): string {
+  try {
+    const saved = window.localStorage.getItem(LIVE_MODEL_STORAGE_KEY)?.trim()
+    return saved || DEFAULT_LIVE_MODEL
+  } catch {
+    return DEFAULT_LIVE_MODEL
+  }
+}
+
+export function saveLiveModel(model: string): void {
+  const cleaned = model.trim() || DEFAULT_LIVE_MODEL
+  try {
+    window.localStorage.setItem(LIVE_MODEL_STORAGE_KEY, cleaned)
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+// Inline AudioWorkletProcessor (bundled as a Blob so it works 100% offline on GitHub Pages / PWA)
+const PCM16_WORKLET_CODE = `
+class Pcm16DownsamplerProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.targetRate = 16000;
+    this.buffer = [];
+    this.chunkSamples = 1600; // ~100ms at 16kHz
+    this.srcIndex = 0;
+  }
+
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || !input[0] || input[0].length === 0) {
+      return true;
+    }
+    const channel = input[0];
+    const ratio = sampleRate / this.targetRate;
+
+    let sumSq = 0;
+    for (let i = 0; i < channel.length; i++) {
+      sumSq += channel[i] * channel[i];
+    }
+    const rms = Math.sqrt(sumSq / channel.length);
+
+    // Downsample via linear interpolation
+    let pos = this.srcIndex;
+    while (pos < channel.length) {
+      const i0 = Math.floor(pos);
+      const i1 = Math.min(i0 + 1, channel.length - 1);
+      const frac = pos - i0;
+      const sample = channel[i0] + (channel[i1] - channel[i0]) * frac;
+      const clamped = Math.max(-1, Math.min(1, sample));
+      const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+      this.buffer.push(int16 | 0);
+      pos += ratio;
+    }
+    this.srcIndex = pos - channel.length;
+
+    if (this.buffer.length >= this.chunkSamples) {
+      const out = new Int16Array(this.buffer.splice(0, this.chunkSamples));
+      this.port.postMessage({ pcm: out.buffer, rms }, [out.buffer]);
+    } else {
+      this.port.postMessage({ rms });
+    }
+    return true;
+  }
+}
+registerProcessor('pcm16-downsampler', Pcm16DownsamplerProcessor);
+`
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize)
+    binary += String.fromCharCode(...slice)
+  }
+  return btoa(binary)
+}
+
+function base64ToInt16Array(base64: string): Int16Array {
+  const binary = atob(base64)
+  const len = binary.length
+  const bytes = new Uint8Array(len)
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2))
+}
+
+function parseSampleRate(mimeType?: string): number {
+  if (!mimeType) return 24000
+  const match = mimeType.match(/rate=(\d+)/i)
+  if (match?.[1]) {
+    const parsed = Number(match[1])
+    if (Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000) {
+      return parsed
+    }
+  }
+  return 24000
+}
+
+export interface LiveSessionCallbacks {
+  onConnected?: () => void
+  onDisconnected?: (reason?: string) => void
+  onError?: (message: string) => void
+  onMicLevel?: (level: number) => void
+  onAiSpeakingChange?: (speaking: boolean) => void
+  onTranscriptChunk?: (role: 'user' | 'model', text: string) => void
+  onTurnComplete?: () => void
+}
+
+export class GeminiLiveClient {
+  private session: Session | null = null
+  private mediaStream: MediaStream | null = null
+  private captureCtx: AudioContext | null = null
+  private workletNode: AudioWorkletNode | null = null
+  private playbackCtx: AudioContext | null = null
+  private activeSources = new Set<AudioBufferSourceNode>()
+  private nextPlayTime = 0
+  private muted = false
+  private isClosing = false
+  private callbacks: LiveSessionCallbacks = {}
+
+  public setMuted(muted: boolean): void {
+    this.muted = muted
+    if (muted) {
+      this.callbacks.onMicLevel?.(0)
+    }
+  }
+
+  public isConnected(): boolean {
+    return this.session !== null
+  }
+
+  public async connect(
+    systemInstruction: string,
+    callbacks: LiveSessionCallbacks,
+  ): Promise<void> {
+    this.callbacks = callbacks
+    this.isClosing = false
+
+    const apiKey = getApiKey()
+    if (!apiKey) {
+      const msg =
+        'Aucune clé API Gemini enregistrée. Configurez-la dans l’onglet Paramètres.'
+      callbacks.onError?.(msg)
+      throw new Error(msg)
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      const msg =
+        'Votre navigateur ne supporte pas la capture micro (HTTPS requis).'
+      callbacks.onError?.(msg)
+      throw new Error(msg)
+    }
+
+    try {
+      // 1. Request microphone with echo cancellation & noise suppression
+      this.mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      })
+    } catch (err: unknown) {
+      const name = err instanceof DOMException ? err.name : ''
+      let msg = 'Impossible d’accéder au microphone.'
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        msg =
+          'Accès au microphone refusé. Autorisez le micro dans les paramètres du navigateur.'
+      } else if (name === 'NotFoundError') {
+        msg = 'Aucun microphone détecté sur cet appareil.'
+      }
+      callbacks.onError?.(msg)
+      await this.disconnect()
+      throw new Error(msg)
+    }
+
+    try {
+      // 2. Prepare AudioContexts (must be created/resumed during user gesture)
+      this.captureCtx = new AudioContext()
+      this.playbackCtx = new AudioContext({ sampleRate: 24000 })
+      if (this.captureCtx.state === 'suspended') {
+        await this.captureCtx.resume()
+      }
+      if (this.playbackCtx.state === 'suspended') {
+        await this.playbackCtx.resume()
+      }
+
+      // 3. Connect Gemini Live WebSocket via @google/genai
+      const model = getLiveModel()
+      const ai = new GoogleGenAI({ apiKey })
+
+      this.session = await ai.live.connect({
+        model,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          systemInstruction,
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+        },
+        callbacks: {
+          onopen: () => {
+            this.callbacks.onConnected?.()
+          },
+          onmessage: (message: LiveServerMessage) => {
+            this.handleServerMessage(message)
+          },
+          onerror: (event: ErrorEvent) => {
+            const detail = event?.message || 'Erreur de connexion Gemini Live.'
+            this.callbacks.onError?.(
+              `Erreur Gemini Live (${model}) : ${detail}. Vérifiez votre clé ou le modèle Live dans Paramètres.`,
+            )
+          },
+          onclose: (event: CloseEvent) => {
+            if (!this.isClosing) {
+              const reason = event?.reason?.trim()
+              if (reason) {
+                this.callbacks.onError?.(
+                  `Session Live fermée (${model}) : ${reason}`,
+                )
+              }
+              void this.disconnect(reason)
+            }
+          },
+        },
+      })
+
+      // 4. Start inline AudioWorklet for 16kHz PCM capture
+      const blob = new Blob([PCM16_WORKLET_CODE], {
+        type: 'application/javascript',
+      })
+      const workletUrl = URL.createObjectURL(blob)
+      try {
+        await this.captureCtx.audioWorklet.addModule(workletUrl)
+      } finally {
+        URL.revokeObjectURL(workletUrl)
+      }
+
+      const source = this.captureCtx.createMediaStreamSource(this.mediaStream)
+      this.workletNode = new AudioWorkletNode(
+        this.captureCtx,
+        'pcm16-downsampler',
+      )
+
+      this.workletNode.port.onmessage = (evt: MessageEvent) => {
+        const data = evt.data as { pcm?: ArrayBuffer; rms?: number }
+        if (typeof data.rms === 'number') {
+          const normalized = this.muted ? 0 : Math.min(1, data.rms * 5.5)
+          this.callbacks.onMicLevel?.(normalized)
+        }
+        if (data.pcm && !this.muted && this.session) {
+          const base64 = arrayBufferToBase64(data.pcm)
+          try {
+            this.session.sendRealtimeInput({
+              audio: {
+                data: base64,
+                mimeType: 'audio/pcm;rate=16000',
+              },
+            })
+          } catch {
+            // Ignore transient send errors during disconnect
+          }
+        }
+      }
+
+      source.connect(this.workletNode)
+      // Keep worklet graph alive without playing mic back to speakers
+      const silentGain = this.captureCtx.createGain()
+      silentGain.gain.value = 0
+      this.workletNode.connect(silentGain)
+      silentGain.connect(this.captureCtx.destination)
+    } catch (err: unknown) {
+      const detail = err instanceof Error ? err.message : 'Erreur inconnue'
+      const msg = `Impossible de démarrer Gemini Live (${getLiveModel()}) : ${detail}. Vérifiez le modèle Live dans Paramètres.`
+      callbacks.onError?.(msg)
+      await this.disconnect()
+      throw new Error(msg)
+    }
+  }
+
+  public sendCanvasSnapshot(base64Jpeg: string): boolean {
+    if (!this.session || !base64Jpeg.trim()) return false
+    const commaIdx = base64Jpeg.indexOf(',')
+    const cleanData =
+      base64Jpeg.startsWith('data:') && commaIdx !== -1
+        ? base64Jpeg.slice(commaIdx + 1)
+        : base64Jpeg.trim()
+
+    try {
+      this.session.sendRealtimeInput({
+        video: {
+          data: cleanData,
+          mimeType: 'image/jpeg',
+        },
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  public sendTextHint(text: string): boolean {
+    if (!this.session || !text.trim()) return false
+    try {
+      this.session.sendRealtimeInput({ text: text.trim() })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  public stopPlayback(): void {
+    for (const source of this.activeSources) {
+      try {
+        source.stop()
+      } catch {
+        // Already stopped
+      }
+      source.disconnect()
+    }
+    this.activeSources.clear()
+    this.nextPlayTime = 0
+    this.callbacks.onAiSpeakingChange?.(false)
+  }
+
+  private handleServerMessage(message: LiveServerMessage): void {
+    const content = message.serverContent
+    if (!content) return
+
+    // Instant barge-in interruption
+    if (content.interrupted) {
+      this.stopPlayback()
+      return
+    }
+
+    // Incoming user transcription
+    if (content.inputTranscription?.text) {
+      this.callbacks.onTranscriptChunk?.('user', content.inputTranscription.text)
+    }
+
+    // Outgoing model transcription
+    if (content.outputTranscription?.text) {
+      this.callbacks.onTranscriptChunk?.('model', content.outputTranscription.text)
+    }
+
+    // Outgoing PCM audio chunks
+    const parts = content.modelTurn?.parts ?? []
+    for (const part of parts) {
+      const inline = part.inlineData
+      if (inline?.data && inline.mimeType?.includes('audio/pcm')) {
+        const rate = parseSampleRate(inline.mimeType)
+        this.enqueuePcmPlayback(inline.data, rate)
+      }
+    }
+
+    if (content.turnComplete) {
+      this.callbacks.onTurnComplete?.()
+    }
+  }
+
+  private enqueuePcmPlayback(base64Data: string, sampleRate: number): void {
+    if (!this.playbackCtx) return
+    if (this.playbackCtx.state === 'suspended') {
+      void this.playbackCtx.resume()
+    }
+
+    const int16 = base64ToInt16Array(base64Data)
+    if (int16.length === 0) return
+
+    const float32 = new Float32Array(int16.length)
+    for (let i = 0; i < int16.length; i += 1) {
+      float32[i] = int16[i] / 0x8000
+    }
+
+    const buffer = this.playbackCtx.createBuffer(1, float32.length, sampleRate)
+    buffer.getChannelData(0).set(float32)
+
+    const source = this.playbackCtx.createBufferSource()
+    source.buffer = buffer
+    source.connect(this.playbackCtx.destination)
+
+    const now = this.playbackCtx.currentTime
+    if (this.nextPlayTime < now + 0.015) {
+      this.nextPlayTime = now + 0.02
+    }
+
+    const startTime = this.nextPlayTime
+    this.nextPlayTime += buffer.duration
+
+    this.activeSources.add(source)
+    this.callbacks.onAiSpeakingChange?.(true)
+
+    source.onended = () => {
+      this.activeSources.delete(source)
+      if (this.activeSources.size === 0) {
+        this.callbacks.onAiSpeakingChange?.(false)
+      }
+    }
+
+    source.start(startTime)
+  }
+
+  public async disconnect(reason?: string): Promise<void> {
+    if (this.isClosing) return
+    this.isClosing = true
+
+    this.stopPlayback()
+
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.onmessage = null
+        this.workletNode.disconnect()
+      } catch {
+        // Ignore
+      }
+      this.workletNode = null
+    }
+
+    if (this.mediaStream) {
+      for (const track of this.mediaStream.getTracks()) {
+        try {
+          track.stop()
+        } catch {
+          // Ignore
+        }
+      }
+      this.mediaStream = null
+    }
+
+    if (this.captureCtx) {
+      try {
+        await this.captureCtx.close()
+      } catch {
+        // Ignore
+      }
+      this.captureCtx = null
+    }
+
+    if (this.playbackCtx) {
+      try {
+        await this.playbackCtx.close()
+      } catch {
+        // Ignore
+      }
+      this.playbackCtx = null
+    }
+
+    if (this.session) {
+      try {
+        this.session.close()
+      } catch {
+        // Ignore
+      }
+      this.session = null
+    }
+
+    this.callbacks.onMicLevel?.(0)
+    this.callbacks.onAiSpeakingChange?.(false)
+    this.callbacks.onDisconnected?.(reason)
+  }
+}
