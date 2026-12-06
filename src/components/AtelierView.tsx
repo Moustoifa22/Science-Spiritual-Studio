@@ -41,6 +41,7 @@ import {
   Pen,
   Pencil,
   PenTool,
+  Pin,
   Plus,
   Radio,
   Redo2,
@@ -49,6 +50,7 @@ import {
   Settings,
   Shapes,
   Shield,
+  Sigma,
   Sparkles,
   Square,
   Trash2,
@@ -64,6 +66,12 @@ import type {
   ExplorationSession,
 } from '../engine/sessionTypes'
 import { renderAtelierPageToDataUrl } from '../utils/canvasRenderer'
+import {
+  renderLatexBlockToPng,
+  renderScientificStampToPng,
+  SCIENTIFIC_STAMPS,
+  type ScientificStampId,
+} from '../utils/scientificStamps'
 import {
   appendPdfPagesToNotebook,
   createNotebook,
@@ -207,6 +215,7 @@ export function AtelierView({
   const shapeMenuRef = useRef<HTMLDivElement | null>(null)
   const eraserMenuRef = useRef<HTMLDivElement | null>(null)
   const pdfMenuRef = useRef<HTMLDivElement | null>(null)
+  const stampMenuRef = useRef<HTMLDivElement | null>(null)
 
   // Context banner state
   const [isContextExpanded, setIsContextExpanded] = useState(
@@ -235,6 +244,10 @@ export function AtelierView({
   const [isEraserMenuOpen, setIsEraserMenuOpen] = useState(false)
   const [isPaperMenuOpen, setIsPaperMenuOpen] = useState(false)
   const [isPdfMenuOpen, setIsPdfMenuOpen] = useState(false)
+  const [isStampMenuOpen, setIsStampMenuOpen] = useState(false)
+  const [customLatexInput, setCustomLatexInput] = useState('')
+  const [isPinningLatex, setIsPinningLatex] = useState(false)
+  const [pinnedFeedbackId, setPinnedFeedbackId] = useState<string | null>(null)
   const [isThumbnailsOpen, setIsThumbnailsOpen] = useState(false)
   const [pdfStatus, setPdfStatus] = useState<string | null>(null)
 
@@ -348,7 +361,15 @@ export function AtelierView({
 
   // Close popovers on outside click
   useEffect(() => {
-    if (!isPaperMenuOpen && !isShapeMenuOpen && !isPdfMenuOpen) return
+    if (
+      !isPaperMenuOpen &&
+      !isShapeMenuOpen &&
+      !isEraserMenuOpen &&
+      !isPdfMenuOpen &&
+      !isStampMenuOpen
+    ) {
+      return
+    }
     const handleOutside = (event: PointerEvent) => {
       const target = event.target as Node
       if (isPaperMenuOpen && paperMenuRef.current && !paperMenuRef.current.contains(target)) {
@@ -363,10 +384,13 @@ export function AtelierView({
       if (isPdfMenuOpen && pdfMenuRef.current && !pdfMenuRef.current.contains(target)) {
         setIsPdfMenuOpen(false)
       }
+      if (isStampMenuOpen && stampMenuRef.current && !stampMenuRef.current.contains(target)) {
+        setIsStampMenuOpen(false)
+      }
     }
     window.addEventListener('pointerdown', handleOutside)
     return () => window.removeEventListener('pointerdown', handleOutside)
-  }, [isPaperMenuOpen, isShapeMenuOpen, isEraserMenuOpen, isPdfMenuOpen])
+  }, [isPaperMenuOpen, isShapeMenuOpen, isEraserMenuOpen, isPdfMenuOpen, isStampMenuOpen])
 
   const toggleFullscreenWithBrowser = useCallback(
     (forceNext?: boolean) => {
@@ -1131,6 +1155,55 @@ export function AtelierView({
     }
   }
 
+  const handlePinLatexToCanvas = async (feedback: AnalysisFeedback) => {
+    if (isPinningLatex) return
+    const latex = extractLatexForCopy(feedback.markdown)
+    if (!latex) return
+    setIsPinningLatex(true)
+    try {
+      const isDark = PAPER_THEMES[paperColor].isDark
+      const rendered = await renderLatexBlockToPng(latex, isDark)
+      whiteboardRef.current?.insertImage(rendered)
+      setTool('lasso')
+      setPinnedFeedbackId(feedback.id)
+      window.setTimeout(() => setPinnedFeedbackId(null), 2200)
+    } catch {
+      setAnalysisError('Impossible d’épingler cette équation sur la feuille.')
+    } finally {
+      setIsPinningLatex(false)
+    }
+  }
+
+  const handleInsertCustomLatexBlock = async () => {
+    const trimmed = customLatexInput.trim()
+    if (!trimmed || isPinningLatex) return
+    setIsPinningLatex(true)
+    try {
+      const isDark = PAPER_THEMES[paperColor].isDark
+      const rendered = await renderLatexBlockToPng(trimmed, isDark)
+      whiteboardRef.current?.insertImage(rendered)
+      setTool('lasso')
+      setCustomLatexInput('')
+      setIsStampMenuOpen(false)
+    } catch {
+      setAnalysisError('Impossible de générer le bloc Texte / LaTeX.')
+    } finally {
+      setIsPinningLatex(false)
+    }
+  }
+
+  const handleInsertScientificStamp = (stampId: ScientificStampId) => {
+    try {
+      const isDark = PAPER_THEMES[paperColor].isDark
+      const rendered = renderScientificStampToPng(stampId, isDark)
+      whiteboardRef.current?.insertImage(rendered)
+      setTool('lasso')
+      setIsStampMenuOpen(false)
+    } catch {
+      setAnalysisError('Impossible d’insérer ce tampon scientifique.')
+    }
+  }
+
   const persistAtelierJourneyUpdate = useCallback(
     (updater: (prev: CognitiveJourney) => CognitiveJourney) => {
       if (!activeSession || !onUpdateSession) return
@@ -1576,14 +1649,28 @@ export function AtelierView({
 
                 <div className="flex items-center gap-1.5">
                   {item.actionMode === 'latex' && (
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyLatex(item)}
-                      className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-400/20"
-                    >
-                      <Copy className="h-3 w-3" />
-                      {copiedFeedbackId === item.id ? 'Copié ✓' : 'Copier le LaTeX'}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={isPinningLatex}
+                        onClick={() => void handlePinLatexToCanvas(item)}
+                        title="Poser cette équation proprement sur la feuille (objet déplaçable)"
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                      >
+                        <Pin className="h-3 w-3" />
+                        {pinnedFeedbackId === item.id
+                          ? 'Épinglé ✓'
+                          : 'Épingler sur la feuille'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyLatex(item)}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-400/20"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {copiedFeedbackId === item.id ? 'Copié ✓' : 'Copier'}
+                      </button>
+                    </>
                   )}
                   {item.modelUsed && (
                     <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[10px] text-slate-400">
@@ -1911,6 +1998,85 @@ export function AtelierView({
             <DraftingCompass className="h-3.5 w-3.5" />
             {!compact && <span className="hidden 2xl:inline">Rapporteur</span>}
           </button>
+        </div>
+
+        {/* Popover Blocs Texte / LaTeX & Tampons scientifiques 1-clic */}
+        <div ref={stampMenuRef} className="relative">
+          <button
+            type="button"
+            title="Blocs Texte / LaTeX & Tampons scientifiques 1-clic"
+            aria-label="Tampons et LaTeX"
+            onClick={() => {
+              setIsStampMenuOpen((prev) => !prev)
+              setIsPaperMenuOpen(false)
+              setIsShapeMenuOpen(false)
+              setIsEraserMenuOpen(false)
+            }}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+              isStampMenuOpen
+                ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-emerald-400/35 hover:text-emerald-200'
+            }`}
+          >
+            <Sigma className="h-3.5 w-3.5 text-emerald-400" />
+            {!compact && <span className="hidden xl:inline">Tampons / LaTeX</span>}
+            <ChevronDown className="h-3 w-3 opacity-70" />
+          </button>
+
+          {isStampMenuOpen && (
+            <div className="absolute top-10 right-0 z-50 w-72 rounded-2xl border border-white/15 bg-[#0E1420] p-3 shadow-2xl backdrop-blur-md sm:left-0 sm:right-auto">
+              {/* Bloc Texte / LaTeX rapide */}
+              <p className="mb-1.5 text-[11px] font-semibold text-emerald-300 uppercase">
+                Épingler Texte / LaTeX
+              </p>
+              <div className="mb-3 space-y-2">
+                <textarea
+                  rows={2}
+                  value={customLatexInput}
+                  onChange={(e) => setCustomLatexInput(e.target.value)}
+                  placeholder="Ex. \frac{d^2 u_C}{dt^2} + \omega_0^2 u_C = 0 ou Théorème : $E = mc^2$"
+                  className="w-full resize-none rounded-xl border border-white/10 bg-[#0B0F17] px-2.5 py-2 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/50 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={!customLatexInput.trim() || isPinningLatex}
+                  onClick={() => void handleInsertCustomLatexBlock()}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-45"
+                >
+                  {isPinningLatex ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Pin className="h-3.5 w-3.5" />
+                  )}
+                  Poser sur la feuille
+                </button>
+              </div>
+
+              {/* Tampons scientifiques 1-clic */}
+              <div className="border-t border-white/10 pt-2.5">
+                <p className="mb-1.5 text-[11px] font-semibold text-sky-300 uppercase">
+                  Tampons scientifiques (1-clic)
+                </p>
+                <div className="space-y-1">
+                  {SCIENTIFIC_STAMPS.map((stamp) => (
+                    <button
+                      key={stamp.id}
+                      type="button"
+                      onClick={() => handleInsertScientificStamp(stamp.id)}
+                      className="flex w-full flex-col rounded-xl border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-sky-400/30 hover:bg-sky-500/10"
+                    >
+                      <span className="text-xs font-medium text-slate-100">
+                        {stamp.label}
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        {stamp.subtitle}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Bouton Coller (visible quand le presse-papiers interne contient une sélection) */}
