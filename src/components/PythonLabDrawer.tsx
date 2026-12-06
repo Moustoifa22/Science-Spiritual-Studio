@@ -13,20 +13,25 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Move3d,
   Pin,
   Play,
   RefreshCw,
+  RotateCcw,
   Save,
   Sparkles,
   Terminal,
   Trash2,
   Wrench,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react'
 import {
   getPyodideStatus,
   runPythonScript,
   subscribePyodideStatus,
+  updatePyodide3dView,
   type PyodideRuntimeStatus,
   type PythonExecutionResult,
 } from '../services/pyodideService'
@@ -103,6 +108,22 @@ export function PythonLabDrawer({
   )
   const [copiedImgIdx, setCopiedImgIdx] = useState<number | null>(null)
   const [simPasteToast, setSimPasteToast] = useState(false)
+
+  // Interactive 3D camera state per figure index
+  const [view3dMap, setView3dMap] = useState<
+    Record<number, { elev: number; azim: number; zoom: number; origElev: number; origAzim: number }>
+  >({})
+  const [live3dUrls, setLive3dUrls] = useState<Record<number, string>>({})
+  const [isUpdating3dIdx, setIsUpdating3dIdx] = useState<number | null>(null)
+  const drag3dRef = useRef<{
+    idx: number
+    pointerId: number
+    startX: number
+    startY: number
+    startElev: number
+    startAzim: number
+    lastRenderAt: number
+  } | null>(null)
 
   // AI generation & refinement state
   const [aiPrompt, setAiPrompt] = useState('')
@@ -183,6 +204,19 @@ export function PythonLabDrawer({
     try {
       const res = await runPythonScript(targetCode, setPyStatus)
       setResult(res)
+      setLive3dUrls({})
+      const next3d: Record<
+        number,
+        { elev: number; azim: number; zoom: number; origElev: number; origAzim: number }
+      > = {}
+      res.figures?.forEach((fig, idx) => {
+        if (fig.is3d) {
+          const elev = fig.elev ?? 30
+          const azim = fig.azim ?? -60
+          next3d[idx] = { elev, azim, zoom: 1, origElev: elev, origAzim: azim }
+        }
+      })
+      setView3dMap(next3d)
     } finally {
       setIsRunning(false)
     }
@@ -338,6 +372,107 @@ export function PythonLabDrawer({
     } catch {
       setAiError('Autorise le presse-papiers ou colle directement dans la zone de code.')
     }
+  }
+
+  const apply3dViewUpdate = async (
+    idx: number,
+    elev: number,
+    azim: number,
+    zoom: number,
+    highRes = false,
+  ) => {
+    setIsUpdating3dIdx(idx)
+    try {
+      const nextUrl = await updatePyodide3dView(idx, elev, azim, zoom, highRes)
+      if (nextUrl) {
+        setLive3dUrls((prev) => ({ ...prev, [idx]: nextUrl }))
+      }
+    } finally {
+      setIsUpdating3dIdx((curr) => (curr === idx ? null : curr))
+    }
+  }
+
+  const handle3dPointerDown = (
+    idx: number,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    const cam = view3dMap[idx]
+    if (!cam) return
+    e.stopPropagation()
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+    drag3dRef.current = {
+      idx,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startElev: cam.elev,
+      startAzim: cam.azim,
+      lastRenderAt: 0,
+    }
+  }
+
+  const handle3dPointerMove = (
+    idx: number,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    const drag = drag3dRef.current
+    if (!drag || drag.idx !== idx || drag.pointerId !== e.pointerId) return
+    e.stopPropagation()
+    const dx = e.clientX - drag.startX
+    const dy = e.clientY - drag.startY
+    const nextAzim = Math.round(drag.startAzim - dx * 0.65)
+    const nextElev = Math.max(-85, Math.min(89, Math.round(drag.startElev + dy * 0.55)))
+    const cam = view3dMap[idx]
+    const zoom = cam?.zoom ?? 1
+
+    setView3dMap((prev) => ({
+      ...prev,
+      [idx]: {
+        ...(prev[idx] ?? { origElev: 30, origAzim: -60, zoom: 1 }),
+        elev: nextElev,
+        azim: nextAzim,
+      },
+    }))
+
+    const now = performance.now()
+    if (now - drag.lastRenderAt > 140) {
+      drag.lastRenderAt = now
+      void apply3dViewUpdate(idx, nextElev, nextAzim, zoom, false)
+    }
+  }
+
+  const handle3dPointerUp = (
+    idx: number,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    const drag = drag3dRef.current
+    if (!drag || drag.idx !== idx || drag.pointerId !== e.pointerId) return
+    drag3dRef.current = null
+    const cam = view3dMap[idx]
+    if (cam) {
+      void apply3dViewUpdate(idx, cam.elev, cam.azim, cam.zoom, true)
+    }
+  }
+
+  const handle3dZoomStep = (idx: number, factor: number) => {
+    const cam = view3dMap[idx]
+    if (!cam) return
+    const nextZoom = Math.max(0.4, Math.min(5, Number((cam.zoom * factor).toFixed(2))))
+    setView3dMap((prev) => ({
+      ...prev,
+      [idx]: { ...cam, zoom: nextZoom },
+    }))
+    void apply3dViewUpdate(idx, cam.elev, cam.azim, nextZoom, true)
+  }
+
+  const handle3dReset = (idx: number) => {
+    const cam = view3dMap[idx]
+    if (!cam) return
+    setView3dMap((prev) => ({
+      ...prev,
+      [idx]: { ...cam, elev: cam.origElev, azim: cam.origAzim, zoom: 1 },
+    }))
+    void apply3dViewUpdate(idx, cam.origElev, cam.origAzim, 1, true)
   }
 
   const handlePinStatementAsPng = async (closeAfter = false) => {
@@ -788,47 +923,121 @@ export function PythonLabDrawer({
               </div>
             )}
 
-            {/* Zone Résultats : Figures PNG + bouton Coller sur la feuille */}
+            {/* Zone Résultats : Figures PNG (2D & 3D interactif) + bouton Coller sur la feuille */}
             {result && result.images.length > 0 && (
               <div className="space-y-3">
-                {result.images.map((imgUrl, idx) => (
-                  <div
-                    key={idx}
-                    className="overflow-hidden rounded-xl border border-white/15 bg-white shadow-md"
-                  >
-                    <img
-                      src={imgUrl}
-                      alt={`Figure Python ${idx + 1}`}
-                      className="block h-auto w-full object-contain"
-                    />
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-[#0E1420] px-3 py-2">
-                      <span className="text-[11px] text-slate-400">
-                        Figure #{idx + 1} (PNG 150 DPI)
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyFigureToClipboard(imgUrl, idx)}
-                          title="Copier l'image dans le presse-papiers"
-                          className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-[#131A26] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/40 hover:text-sky-200"
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                          <span>{copiedImgIdx === idx ? 'Copié ✓' : 'Copier'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handlePinFigure(imgUrl, idx, false)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
-                        >
-                          <Pin className="h-3.5 w-3.5" />
-                          {pinnedIdx === idx
-                            ? 'Collé ✓'
-                            : 'Coller sur la feuille'}
-                        </button>
+                {result.images.map((rawImgUrl, idx) => {
+                  const is3d = Boolean(result.figures?.[idx]?.is3d && view3dMap[idx])
+                  const cam3d = view3dMap[idx]
+                  const imgUrl = live3dUrls[idx] ?? rawImgUrl
+
+                  return (
+                    <div
+                      key={idx}
+                      className="overflow-hidden rounded-xl border border-white/15 bg-white shadow-md"
+                    >
+                      {is3d && cam3d ? (
+                        <div className="relative">
+                          {/* Barre HUD 3D interactif */}
+                          <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-200 bg-slate-100 px-2.5 py-1.5 text-[10px] text-slate-700">
+                            <span className="inline-flex items-center gap-1 font-semibold text-sky-700">
+                              <Move3d className="h-3.5 w-3.5" />
+                              3D interactif · Glisser pour tourner
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <span className="font-mono text-[10px] text-slate-500">
+                                {Math.round(cam3d.azim)}° / {Math.round(cam3d.elev)}° · {cam3d.zoom.toFixed(1)}×
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handle3dZoomStep(idx, 1.35)}
+                                title="Zoomer dans la 3D"
+                                className="rounded bg-white p-1 text-slate-700 shadow-sm hover:bg-sky-100"
+                              >
+                                <ZoomIn className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handle3dZoomStep(idx, 0.74)}
+                                title="Dézoomer"
+                                className="rounded bg-white p-1 text-slate-700 shadow-sm hover:bg-sky-100"
+                              >
+                                <ZoomOut className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handle3dReset(idx)}
+                                title="Réinitialiser la vue 3D"
+                                className="rounded bg-white p-1 text-slate-700 shadow-sm hover:bg-amber-100"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div
+                            onPointerDown={(e) => handle3dPointerDown(idx, e)}
+                            onPointerMove={(e) => handle3dPointerMove(idx, e)}
+                            onPointerUp={(e) => handle3dPointerUp(idx, e)}
+                            onWheel={(e) => {
+                              e.preventDefault()
+                              handle3dZoomStep(idx, e.deltaY < 0 ? 1.18 : 0.85)
+                            }}
+                            style={{ touchAction: 'none' }}
+                            className="relative cursor-grab select-none active:cursor-grabbing"
+                          >
+                            <img
+                              src={imgUrl}
+                              alt={`Figure 3D interactive ${idx + 1}`}
+                              draggable={false}
+                              className="block h-auto w-full object-contain"
+                            />
+                            {isUpdating3dIdx === idx && (
+                              <span className="pointer-events-none absolute right-2 bottom-2 rounded-full bg-black/65 px-2 py-0.5 text-[10px] text-white backdrop-blur-sm">
+                                Mise à jour 3D…
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ) : (
+                        <img
+                          src={imgUrl}
+                          alt={`Figure Python ${idx + 1}`}
+                          className="block h-auto w-full object-contain"
+                        />
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-[#0E1420] px-3 py-2">
+                        <span className="text-[11px] text-slate-400">
+                          {is3d ? `Vue 3D #${idx + 1}` : `Figure #${idx + 1}`} (PNG 150 DPI)
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyFigureToClipboard(imgUrl, idx)}
+                            title="Copier l'image dans le presse-papiers"
+                            className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-[#131A26] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/40 hover:text-sky-200"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                            <span>{copiedImgIdx === idx ? 'Copié ✓' : 'Copier'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handlePinFigure(imgUrl, idx, false)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
+                          >
+                            <Pin className="h-3.5 w-3.5" />
+                            {pinnedIdx === idx
+                              ? 'Collé ✓'
+                              : is3d
+                                ? 'Coller cet angle'
+                                : 'Coller sur la feuille'}
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
 

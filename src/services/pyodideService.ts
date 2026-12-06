@@ -12,9 +12,17 @@ export interface PythonExerciseData {
   hints?: string[]
 }
 
+export interface PythonFigureItem {
+  dataUrl: string
+  is3d: boolean
+  elev?: number
+  azim?: number
+}
+
 export interface PythonExecutionResult {
   ok: boolean
   images: string[]
+  figures?: PythonFigureItem[]
   stdout: string
   stderr: string
   htmlOutput?: string
@@ -187,16 +195,44 @@ finally:
     plt.show = _orig_show
 
 _images = []
-try:
-    for _fig_num in plt.get_fignums():
-        _fig = plt.figure(_fig_num)
-        _buf = io.BytesIO()
-        _fig.savefig(_buf, format='png', dpi=150, bbox_inches='tight', facecolor='white')
-        _buf.seek(0)
-        _b64 = base64.b64encode(_buf.read()).decode('ascii')
-        _images.append('data:image/png;base64,' + _b64)
-finally:
-    plt.close('all')
+_figures_meta = []
+_tafakkur_3d_figs = {}
+
+for _idx, _fig_num in enumerate(plt.get_fignums()):
+    _fig = plt.figure(_fig_num)
+    _axes_3d = [ax for ax in _fig.axes if getattr(ax, 'name', '') == '3d']
+    _is_3d = len(_axes_3d) > 0
+    _buf = io.BytesIO()
+    _fig.savefig(_buf, format='png', dpi=150, bbox_inches='tight', facecolor='white')
+    _buf.seek(0)
+    _data_url = 'data:image/png;base64,' + base64.b64encode(_buf.read()).decode('ascii')
+    _images.append(_data_url)
+
+    if _is_3d:
+        _ax0 = _axes_3d[0]
+        _elev = float(getattr(_ax0, 'elev', 30.0) or 30.0)
+        _azim = float(getattr(_ax0, 'azim', -60.0) or -60.0)
+        _orig_lims = [
+            (ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d())
+            for ax in _axes_3d
+        ]
+        _tafakkur_3d_figs[_idx] = {
+            'fig': _fig,
+            'axes': _axes_3d,
+            'orig_lims': _orig_lims,
+        }
+        _figures_meta.append({
+            'dataUrl': _data_url,
+            'is3d': True,
+            'elev': _elev,
+            'azim': _azim,
+        })
+    else:
+        _figures_meta.append({
+            'dataUrl': _data_url,
+            'is3d': False,
+        })
+        plt.close(_fig)
 
 _exercise_data = None
 _raw_ex = _ns.get('EXERCISE_DATA')
@@ -217,6 +253,7 @@ if isinstance(_raw_html, str) and _raw_html.strip():
 json.dumps({
     "ok": _error_msg is None,
     "images": _images,
+    "figures": _figures_meta,
     "stdout": _stdout_buf.getvalue(),
     "stderr": _stderr_buf.getvalue(),
     "htmlOutput": _html_output,
@@ -274,6 +311,7 @@ export async function runPythonScript(
     const parsed = JSON.parse(String(rawJson)) as {
       ok: boolean
       images?: string[]
+      figures?: PythonFigureItem[]
       stdout?: string
       stderr?: string
       htmlOutput?: string | null
@@ -284,6 +322,7 @@ export async function runPythonScript(
     return {
       ok: Boolean(parsed.ok),
       images: Array.isArray(parsed.images) ? parsed.images : [],
+      figures: Array.isArray(parsed.figures) ? parsed.figures : undefined,
       stdout: typeof parsed.stdout === 'string' ? parsed.stdout : '',
       stderr: typeof parsed.stderr === 'string' ? parsed.stderr : '',
       htmlOutput: parsed.htmlOutput ?? undefined,
@@ -302,5 +341,56 @@ export async function runPythonScript(
       stderr: '',
       error: msg,
     }
+  }
+}
+
+const UPDATE_3D_VIEW_SCRIPT = `
+import io, base64
+
+_entry = _tafakkur_3d_figs.get(_tafakkur_3d_idx)
+_out_url = ""
+if _entry is not None:
+    _fig = _entry['fig']
+    _axes = _entry['axes']
+    _orig_lims = _entry['orig_lims']
+    _z = max(0.35, min(6.0, float(_tafakkur_3d_zoom)))
+    for _ax, (_xl, _yl, _zl) in zip(_axes, _orig_lims):
+        _ax.view_init(elev=float(_tafakkur_3d_elev), azim=float(_tafakkur_3d_azim))
+        _xc, _hx = (_xl[0] + _xl[1]) / 2.0, (_xl[1] - _xl[0]) / 2.0
+        _yc, _hy = (_yl[0] + _yl[1]) / 2.0, (_yl[1] - _yl[0]) / 2.0
+        _zc, _hz = (_zl[0] + _zl[1]) / 2.0, (_zl[1] - _zl[0]) / 2.0
+        _ax.set_xlim3d(_xc - _hx / _z, _xc + _hx / _z)
+        _ax.set_ylim3d(_yc - _hy / _z, _yc + _hy / _z)
+        _ax.set_zlim3d(_zc - _hz / _z, _zc + _hz / _z)
+    _buf = io.BytesIO()
+    _fig.savefig(_buf, format='png', dpi=int(_tafakkur_3d_dpi), bbox_inches='tight', facecolor='white')
+    _buf.seek(0)
+    _out_url = 'data:image/png;base64,' + base64.b64encode(_buf.read()).decode('ascii')
+_out_url
+`
+
+/**
+ * Fait pivoter et zoomer une figure matplotlib 3D vivante dans Pyodide
+ * sans ré-exécuter le script utilisateur.
+ */
+export async function updatePyodide3dView(
+  figIndex: number,
+  elev: number,
+  azim: number,
+  zoom: number,
+  highRes = false,
+): Promise<string | null> {
+  if (!pyodideInstance) return null
+  try {
+    pyodideInstance.globals.set('_tafakkur_3d_idx', figIndex)
+    pyodideInstance.globals.set('_tafakkur_3d_elev', elev)
+    pyodideInstance.globals.set('_tafakkur_3d_azim', azim)
+    pyodideInstance.globals.set('_tafakkur_3d_zoom', zoom)
+    pyodideInstance.globals.set('_tafakkur_3d_dpi', highRes ? 150 : 105)
+    const out = await pyodideInstance.runPythonAsync(UPDATE_3D_VIEW_SCRIPT)
+    const url = String(out || '')
+    return url.startsWith('data:image/png') ? url : null
+  } catch {
+    return null
   }
 }
