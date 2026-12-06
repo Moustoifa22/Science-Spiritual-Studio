@@ -2,18 +2,26 @@ import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@go
 import { getApiKey } from './geminiService'
 
 const LIVE_MODEL_STORAGE_KEY = 'tafakkur_gemini_live_model_v1'
-export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live'
+export const DEFAULT_LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025'
 
 export const LIVE_MODEL_SUGGESTIONS = [
+  'gemini-2.5-flash-native-audio-preview-12-2025',
+  'gemini-live-2.5-flash-native-audio',
+  'gemini-4-live',
+] as const
+
+const DEPRECATED_INVALID_LIVE_MODELS = new Set([
   'gemini-3.8-live',
   'gemini-3.5-flash-live',
-  'gemini-2.5-flash-native-audio-preview-12-2025',
-] as const
+])
 
 export function getLiveModel(): string {
   try {
     const saved = window.localStorage.getItem(LIVE_MODEL_STORAGE_KEY)?.trim()
-    return saved || DEFAULT_LIVE_MODEL
+    if (!saved || DEPRECATED_INVALID_LIVE_MODELS.has(saved)) {
+      return DEFAULT_LIVE_MODEL
+    }
+    return saved
   } catch {
     return DEFAULT_LIVE_MODEL
   }
@@ -202,44 +210,67 @@ export class GeminiLiveClient {
         await this.playbackCtx.resume()
       }
 
-      // 3. Connect Gemini Live WebSocket via @google/genai
-      const model = getLiveModel()
+      // 3. Connect Gemini Live WebSocket via @google/genai (with automatic fallback chain)
+      const preferredModel = getLiveModel()
+      const candidateModels = [
+        preferredModel,
+        ...LIVE_MODEL_SUGGESTIONS.filter((m) => m !== preferredModel),
+      ]
       const ai = new GoogleGenAI({ apiKey })
 
-      this.session = await ai.live.connect({
-        model,
-        config: {
-          responseModalities: [Modality.AUDIO],
-          systemInstruction,
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-        },
-        callbacks: {
-          onopen: () => {
-            this.callbacks.onConnected?.()
-          },
-          onmessage: (message: LiveServerMessage) => {
-            this.handleServerMessage(message)
-          },
-          onerror: (event: ErrorEvent) => {
-            const detail = event?.message || 'Erreur de connexion Gemini Live.'
-            this.callbacks.onError?.(
-              `Erreur Gemini Live (${model}) : ${detail}. Vérifiez votre clé ou le modèle Live dans Paramètres.`,
-            )
-          },
-          onclose: (event: CloseEvent) => {
-            if (!this.isClosing) {
-              const reason = event?.reason?.trim()
-              if (reason) {
+      let connectedModel = preferredModel
+      let lastConnectError: unknown = null
+
+      for (const candidate of candidateModels) {
+        try {
+          this.session = await ai.live.connect({
+            model: candidate,
+            config: {
+              responseModalities: [Modality.AUDIO],
+              systemInstruction,
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+            },
+            callbacks: {
+              onopen: () => {
+                this.callbacks.onConnected?.()
+              },
+              onmessage: (message: LiveServerMessage) => {
+                this.handleServerMessage(message)
+              },
+              onerror: (event: ErrorEvent) => {
+                const detail = event?.message || 'Erreur de connexion Gemini Live.'
                 this.callbacks.onError?.(
-                  `Session Live fermée (${model}) : ${reason}`,
+                  `Erreur Gemini Live (${candidate}) : ${detail}. Vérifiez votre clé ou le modèle Live dans Paramètres.`,
                 )
-              }
-              void this.disconnect(reason)
-            }
-          },
-        },
-      })
+              },
+              onclose: (event: CloseEvent) => {
+                if (!this.isClosing) {
+                  const reason = event?.reason?.trim()
+                  if (reason) {
+                    this.callbacks.onError?.(
+                      `Session Live fermée (${candidate}) : ${reason}`,
+                    )
+                  }
+                  void this.disconnect(reason)
+                }
+              },
+            },
+          })
+          connectedModel = candidate
+          if (connectedModel !== preferredModel) {
+            saveLiveModel(connectedModel)
+          }
+          break
+        } catch (err) {
+          lastConnectError = err
+          this.session = null
+        }
+      }
+
+      if (!this.session) {
+        throw lastConnectError ?? new Error('Aucun modèle Live disponible.')
+      }
 
       // 4. Start inline AudioWorklet for 16kHz PCM capture
       const blob = new Blob([PCM16_WORKLET_CODE], {

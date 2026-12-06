@@ -288,7 +288,7 @@ export function SettingsView({ onApiKeyChange }: SettingsViewProps) {
                 value={liveModel}
                 onChange={(e) => setLiveModel(e.target.value)}
                 onBlur={() => handleSaveLiveModel()}
-                placeholder="gemini-3.8-live"
+                placeholder="gemini-2.5-flash-native-audio-preview-12-2025"
                 spellCheck={false}
                 className="min-w-[220px] flex-1 rounded-xl border border-white/10 bg-[#0B0F17] px-3.5 py-2.5 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/60 focus:outline-none"
               />
