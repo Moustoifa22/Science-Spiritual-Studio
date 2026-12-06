@@ -80,6 +80,8 @@ import {
   deleteNotebook,
   deletePage,
   duplicatePage,
+  exportAtelierBackup,
+  importAtelierBackup,
   initAtelierDb,
   listNotebooks,
   listPages,
@@ -210,6 +212,7 @@ export function AtelierView({
   const whiteboardRef = useRef<WhiteboardCanvasHandle | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const pdfInputRef = useRef<HTMLInputElement | null>(null)
+  const backupInputRef = useRef<HTMLInputElement | null>(null)
   const pdfImportTargetRef = useRef<'new-notebook' | 'append-active'>('new-notebook')
   const paperMenuRef = useRef<HTMLDivElement | null>(null)
   const shapeMenuRef = useRef<HTMLDivElement | null>(null)
@@ -250,6 +253,10 @@ export function AtelierView({
   const [pinnedFeedbackId, setPinnedFeedbackId] = useState<string | null>(null)
   const [isThumbnailsOpen, setIsThumbnailsOpen] = useState(false)
   const [pdfStatus, setPdfStatus] = useState<string | null>(null)
+  const [backupNotice, setBackupNotice] = useState<{
+    ok: boolean
+    message: string
+  } | null>(null)
 
   // Dexie Notebooks & Multi-page state
   const [dbReady, setDbReady] = useState(false)
@@ -727,6 +734,65 @@ export function AtelierView({
       const nextIndex = Math.min(Math.max(0, prevIdx - 1), updatedPages.length - 1)
       setActivePageId(updatedPages[nextIndex].id)
       syncPageAppearance(updatedPages[nextIndex])
+    }
+  }
+
+  const handleExportAtelierBackup = async () => {
+    setBackupNotice(null)
+    try {
+      await flushPendingSave()
+      const { notebookCount, pageCount } = await exportAtelierBackup()
+      setBackupNotice({
+        ok: true,
+        message: `Sauvegarde exportée : ${notebookCount} cahier${notebookCount > 1 ? 's' : ''} (${pageCount} page${pageCount > 1 ? 's' : ''}).`,
+      })
+    } catch {
+      setBackupNotice({
+        ok: false,
+        message: 'Impossible d’exporter la sauvegarde des cahiers.',
+      })
+    }
+  }
+
+  const handleImportAtelierBackup = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setBackupNotice(null)
+    try {
+      await flushPendingSave()
+      const text = await file.text()
+      const result = await importAtelierBackup(text)
+      if (!result.ok) {
+        setBackupNotice({
+          ok: false,
+          message: result.error || 'Échec de la restauration.',
+        })
+        return
+      }
+      const reloadedNotebooks = await listNotebooks()
+      setNotebooks(reloadedNotebooks)
+      if (activeNotebookId) {
+        const reloadedPages = await listPages(activeNotebookId)
+        if (reloadedPages.length > 0) {
+          setPages(reloadedPages)
+          if (!reloadedPages.some((p) => p.id === activePageId)) {
+            setActivePageId(reloadedPages[0].id)
+            syncPageAppearance(reloadedPages[0])
+          }
+        }
+      }
+      setBackupNotice({
+        ok: true,
+        message: `Restauration réussie : ${result.notebooksImported} cahier${result.notebooksImported > 1 ? 's' : ''} et ${result.pagesImported} page${result.pagesImported > 1 ? 's' : ''} importés.`,
+      })
+    } catch {
+      setBackupNotice({
+        ok: false,
+        message: 'Impossible de lire le fichier de sauvegarde sélectionné.',
+      })
     }
   }
 
@@ -2977,6 +3043,58 @@ export function AtelierView({
                 Créer
               </button>
             </form>
+
+            {/* Sauvegarde globale de tous les cahiers (Export / Import JSON) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-3">
+              <span className="text-[11px] text-slate-400">
+                Sauvegarde complète IndexedDB (traits vectoriels + photos/PDF) :
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={backupInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={(e) => void handleImportAtelierBackup(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleExportAtelierBackup()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20"
+                >
+                  <FileDown className="h-3.5 w-3.5" />
+                  Exporter tous les cahiers (.json)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => backupInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400/35 hover:text-amber-200"
+                >
+                  <FileUp className="h-3.5 w-3.5 text-amber-300" />
+                  Restaurer une sauvegarde (.json)
+                </button>
+              </div>
+            </div>
+
+            {backupNotice && (
+              <div
+                role="status"
+                className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                  backupNotice.ok
+                    ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
+                    : 'border-rose-400/30 bg-rose-500/10 text-rose-200'
+                }`}
+              >
+                <span>{backupNotice.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setBackupNotice(null)}
+                  className="shrink-0 underline opacity-80 hover:opacity-100"
+                >
+                  Fermer
+                </button>
+              </div>
+            )}
           </div>
         )}
       </section>

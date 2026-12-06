@@ -581,3 +581,202 @@ export async function initAtelierDb(): Promise<{
     pages,
   }
 }
+
+export interface AtelierBackupPayload {
+  app: 'tafakkur-lab-atelier'
+  version: 1
+  exportedAt: string
+  notebooks: AtelierNotebook[]
+  pages: AtelierPage[]
+}
+
+export interface AtelierBackupImportResult {
+  ok: boolean
+  notebooksImported: number
+  pagesImported: number
+  error?: string
+}
+
+/**
+ * Exporte l'intégralité des cahiers et pages de l'Atelier (traits vectoriels + images)
+ * dans un fichier JSON téléchargeable hors-ligne.
+ */
+export async function exportAtelierBackup(): Promise<{
+  notebookCount: number
+  pageCount: number
+}> {
+  const [notebooks, pages] = await Promise.all([
+    atelierDb.notebooks.orderBy('createdAt').toArray(),
+    atelierDb.pages.toArray(),
+  ])
+
+  const now = new Date()
+  const payload: AtelierBackupPayload = {
+    app: 'tafakkur-lab-atelier',
+    version: 1,
+    exportedAt: now.toISOString(),
+    notebooks,
+    pages,
+  }
+
+  const yyyy = now.getFullYear()
+  const mm = String(now.getMonth() + 1).padStart(2, '0')
+  const dd = String(now.getDate()).padStart(2, '0')
+  const fileName = `tafakkur-atelier-backup-${yyyy}-${mm}-${dd}.json`
+
+  const blob = new Blob([JSON.stringify(payload)], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+
+  const link = document.createElement('a')
+  link.href = url
+  link.download = fileName
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
+
+  return {
+    notebookCount: notebooks.length,
+    pageCount: pages.length,
+  }
+}
+
+const VALID_BACKGROUNDS = new Set<PageBackground>(['grid', 'dots', 'lined', 'blank'])
+const VALID_PAPER_COLORS = new Set<PaperColor>(['dark', 'white', 'cream', 'slate'])
+
+/**
+ * Importe et fusionne une sauvegarde JSON complète des cahiers Atelier dans IndexedDB
+ * (préserve les cahiers existants non présents dans le fichier).
+ */
+export async function importAtelierBackup(
+  jsonText: string,
+): Promise<AtelierBackupImportResult> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(jsonText)
+  } catch {
+    return {
+      ok: false,
+      notebooksImported: 0,
+      pagesImported: 0,
+      error: 'Le fichier sélectionné ne contient pas un JSON valide.',
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    return {
+      ok: false,
+      notebooksImported: 0,
+      pagesImported: 0,
+      error: 'Format de sauvegarde Atelier non reconnu.',
+    }
+  }
+
+  const record = parsed as Record<string, unknown>
+  if (!Array.isArray(record.notebooks) || !Array.isArray(record.pages)) {
+    return {
+      ok: false,
+      notebooksImported: 0,
+      pagesImported: 0,
+      error:
+        'Ce fichier ne semble pas être une sauvegarde de cahiers Atelier (tableaux "notebooks" ou "pages" manquants).',
+    }
+  }
+
+  const now = Date.now()
+  const validNotebooks: AtelierNotebook[] = []
+  const validNotebookIds = new Set<string>()
+
+  for (const rawNb of record.notebooks) {
+    if (!rawNb || typeof rawNb !== 'object') continue
+    const nb = rawNb as Record<string, unknown>
+    if (typeof nb.id !== 'string' || !nb.id.trim()) continue
+    const id = nb.id.trim()
+    validNotebookIds.add(id)
+    validNotebooks.push({
+      id,
+      title:
+        typeof nb.title === 'string' && nb.title.trim()
+          ? nb.title.trim()
+          : 'Cahier importé',
+      color:
+        typeof nb.color === 'string' && nb.color.trim()
+          ? nb.color.trim()
+          : NOTEBOOK_COLORS[0],
+      createdAt: typeof nb.createdAt === 'number' ? nb.createdAt : now,
+      updatedAt: typeof nb.updatedAt === 'number' ? nb.updatedAt : now,
+    })
+  }
+
+  const validPages: AtelierPage[] = []
+  for (const rawPg of record.pages) {
+    if (!rawPg || typeof rawPg !== 'object') continue
+    const pg = rawPg as Record<string, unknown>
+    if (
+      typeof pg.id !== 'string' ||
+      !pg.id.trim() ||
+      typeof pg.notebookId !== 'string' ||
+      !validNotebookIds.has(pg.notebookId.trim())
+    ) {
+      continue
+    }
+
+    const background: PageBackground =
+      typeof pg.background === 'string' &&
+      VALID_BACKGROUNDS.has(pg.background as PageBackground)
+        ? (pg.background as PageBackground)
+        : 'dots'
+    const paperColor: PaperColor | undefined =
+      typeof pg.paperColor === 'string' &&
+      VALID_PAPER_COLORS.has(pg.paperColor as PaperColor)
+        ? (pg.paperColor as PaperColor)
+        : undefined
+
+    validPages.push({
+      id: pg.id.trim(),
+      notebookId: pg.notebookId.trim(),
+      order: typeof pg.order === 'number' ? pg.order : 0,
+      title:
+        typeof pg.title === 'string' && pg.title.trim()
+          ? pg.title.trim()
+          : 'Page',
+      background,
+      paperColor,
+      strokes: Array.isArray(pg.strokes) ? (pg.strokes as VectorStroke[]) : [],
+      images: Array.isArray(pg.images) ? (pg.images as CanvasImage[]) : [],
+      backgroundImage:
+        typeof pg.backgroundImage === 'string' ? pg.backgroundImage : null,
+      updatedAt: typeof pg.updatedAt === 'number' ? pg.updatedAt : now,
+    })
+  }
+
+  if (validNotebooks.length === 0) {
+    return {
+      ok: false,
+      notebooksImported: 0,
+      pagesImported: 0,
+      error: 'Aucun cahier Atelier valide n’a été trouvé dans ce fichier.',
+    }
+  }
+
+  await atelierDb.transaction(
+    'rw',
+    atelierDb.notebooks,
+    atelierDb.pages,
+    async () => {
+      await atelierDb.notebooks.bulkPut(validNotebooks)
+      if (validPages.length > 0) {
+        await atelierDb.pages.bulkPut(validPages)
+      }
+    },
+  )
+
+  return {
+    ok: true,
+    notebooksImported: validNotebooks.length,
+    pagesImported: validPages.length,
+  }
+}
