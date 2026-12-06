@@ -543,8 +543,11 @@ export function AtelierView({
       setTool('lasso')
       whiteboardRef.current?.insertImage(compressed)
       setAnalysisError(null)
-    } catch {
-      setAnalysisError("Impossible de charger ou compresser l'image sélectionnée.")
+    } catch (err) {
+      console.error('[Tafakkur Lab] Erreur import image:', err)
+      setAnalysisError(
+        "Format d'image non supporté par le navigateur (ex. HEIC). Essayez une image JPG, PNG ou WebP.",
+      )
     }
   }, [])
 
@@ -644,7 +647,8 @@ export function AtelierView({
     event.target.value = ''
     if (!file) return
 
-    if (!file.type.startsWith('image/')) {
+    const hasImageExt = /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(file.name)
+    if (file.type && !file.type.startsWith('image/') && !hasImageExt) {
       setAnalysisError('Veuillez sélectionner un fichier image (PNG, JPG, WebP…).')
       return
     }

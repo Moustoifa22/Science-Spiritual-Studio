@@ -26,42 +26,102 @@ export interface CompressedImageResult {
   height: number
 }
 
+function readBlobAsDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && reader.result.length > 0) {
+        resolve(reader.result)
+      } else {
+        reject(new Error('Empty FileReader result'))
+      }
+    }
+    reader.onerror = () => reject(new Error('FileReader error'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+function loadHtmlImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const el = new Image()
+    el.onload = () => resolve(el)
+    el.onerror = () => reject(new Error('HTMLImageElement load failed'))
+    el.src = src
+  })
+}
+
+function drawSourceToCompressedDataUrl(
+  source: CanvasImageSource,
+  naturalW: number,
+  naturalH: number,
+  maxWidth: number,
+  preferPng: boolean,
+): CompressedImageResult {
+  const safeW = Math.max(1, naturalW || 800)
+  const safeH = Math.max(1, naturalH || 600)
+  const ratio = safeW > maxWidth ? maxWidth / safeW : 1
+  const targetW = Math.max(1, Math.round(safeW * ratio))
+  const targetH = Math.max(1, Math.round(safeH * ratio))
+
+  const canvas = document.createElement('canvas')
+  canvas.width = targetW
+  canvas.height = targetH
+  const ctx = canvas.getContext('2d')
+  if (!ctx) {
+    throw new Error('Canvas 2D context unavailable')
+  }
+  ctx.drawImage(source, 0, 0, targetW, targetH)
+
+  const src = preferPng
+    ? canvas.toDataURL('image/png')
+    : canvas.toDataURL('image/jpeg', 0.85)
+
+  return { src, width: targetW, height: targetH }
+}
+
 export async function compressImageToDataUrl(
   fileOrBlob: Blob,
   maxWidth = 1600,
 ): Promise<CompressedImageResult> {
-  const objectUrl = URL.createObjectURL(fileOrBlob)
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image()
-      el.onload = () => resolve(el)
-      el.onerror = () => reject(new Error('Image load failed'))
-      el.src = objectUrl
-    })
+  const preferPng = fileOrBlob.type === 'image/png'
 
-    const naturalW = img.naturalWidth || img.width || 800
-    const naturalH = img.naturalHeight || img.height || 600
-    const ratio = naturalW > maxWidth ? maxWidth / naturalW : 1
-    const targetW = Math.max(1, Math.round(naturalW * ratio))
-    const targetH = Math.max(1, Math.round(naturalH * ratio))
-
-    const canvas = document.createElement('canvas')
-    canvas.width = targetW
-    canvas.height = targetH
-    const ctx = canvas.getContext('2d')
-    if (!ctx) {
-      throw new Error('Canvas 2D context unavailable')
+  // 1. Fast path: createImageBitmap (respects EXIF orientation on mobile/tablet)
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(fileOrBlob)
+      try {
+        return drawSourceToCompressedDataUrl(
+          bitmap,
+          bitmap.width,
+          bitmap.height,
+          maxWidth,
+          preferPng,
+        )
+      } finally {
+        bitmap.close?.()
+      }
+    } catch {
+      // Fall through to FileReader + HTMLImageElement
     }
-    ctx.drawImage(img, 0, 0, targetW, targetH)
+  }
 
-    const isPng = fileOrBlob.type === 'image/png'
-    const src = isPng
-      ? canvas.toDataURL('image/png')
-      : canvas.toDataURL('image/jpeg', 0.85)
-
-    return { src, width: targetW, height: targetH }
-  } finally {
-    URL.revokeObjectURL(objectUrl)
+  // 2. Fallback: FileReader -> DataURL -> HTMLImageElement -> Canvas
+  const dataUrl = await readBlobAsDataUrl(fileOrBlob)
+  try {
+    const img = await loadHtmlImage(dataUrl)
+    return drawSourceToCompressedDataUrl(
+      img,
+      img.naturalWidth || img.width,
+      img.naturalHeight || img.height,
+      maxWidth,
+      preferPng,
+    )
+  } catch (err) {
+    // 3. Last resort: if it's already a valid image data URL, insert without re-encoding
+    if (dataUrl.startsWith('data:image/')) {
+      return { src: dataUrl, width: 800, height: 600 }
+    }
+    throw err
   }
 }
 
