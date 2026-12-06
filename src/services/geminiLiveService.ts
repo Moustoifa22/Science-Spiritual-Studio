@@ -36,6 +36,94 @@ export function saveLiveModel(model: string): void {
   }
 }
 
+interface RawGeminiModelEntry {
+  name?: string
+  supportedGenerationMethods?: string[]
+}
+
+interface RawModelsListResponse {
+  models?: RawGeminiModelEntry[]
+  error?: { message?: string }
+}
+
+export interface DetectedLiveModelsResult {
+  ok: boolean
+  models: string[]
+  apiVersionUsed?: 'v1beta' | 'v1alpha'
+  error?: string
+}
+
+async function queryLiveModelsForVersion(
+  apiKey: string,
+  version: 'v1beta' | 'v1alpha',
+): Promise<{ models: string[]; error?: string }> {
+  try {
+    const url = `https://generativelanguage.googleapis.com/${version}/models?pageSize=100&key=${encodeURIComponent(apiKey)}`
+    const response = await fetch(url)
+    const data = (await response.json()) as RawModelsListResponse
+    if (!response.ok) {
+      return {
+        models: [],
+        error: data?.error?.message || `HTTP ${response.status}`,
+      }
+    }
+    const liveModels = (data.models ?? [])
+      .filter((entry) =>
+        Array.isArray(entry.supportedGenerationMethods) &&
+        entry.supportedGenerationMethods.includes('bidiGenerateContent'),
+      )
+      .map((entry) => (entry.name ?? '').replace(/^models\//, '').trim())
+      .filter((name) => name.length > 0)
+
+    return { models: liveModels }
+  } catch (err: unknown) {
+    return {
+      models: [],
+      error: err instanceof Error ? err.message : 'Erreur réseau',
+    }
+  }
+}
+
+export async function fetchAvailableLiveModels(
+  apiKey: string,
+): Promise<DetectedLiveModelsResult> {
+  const cleanedKey = apiKey.trim()
+  if (!cleanedKey) {
+    return {
+      ok: false,
+      models: [],
+      error: 'Aucune clé API Gemini renseignée.',
+    }
+  }
+
+  const beta = await queryLiveModelsForVersion(cleanedKey, 'v1beta')
+  if (beta.models.length > 0) {
+    return {
+      ok: true,
+      models: beta.models,
+      apiVersionUsed: 'v1beta',
+    }
+  }
+
+  const alpha = await queryLiveModelsForVersion(cleanedKey, 'v1alpha')
+  if (alpha.models.length > 0) {
+    return {
+      ok: true,
+      models: alpha.models,
+      apiVersionUsed: 'v1alpha',
+    }
+  }
+
+  return {
+    ok: false,
+    models: [],
+    error:
+      beta.error ||
+      alpha.error ||
+      'Aucun modèle compatible bidiGenerateContent détecté sur cette clé.',
+  }
+}
+
 // Inline AudioWorkletProcessor (bundled as a Blob so it works 100% offline on GitHub Pages / PWA)
 const PCM16_WORKLET_CODE = `
 class Pcm16DownsamplerProcessor extends AudioWorkletProcessor {
@@ -61,7 +149,6 @@ class Pcm16DownsamplerProcessor extends AudioWorkletProcessor {
     }
     const rms = Math.sqrt(sumSq / channel.length);
 
-    // Downsample via linear interpolation
     let pos = this.srcIndex;
     while (pos < channel.length) {
       const i0 = Math.floor(pos);
@@ -105,7 +192,11 @@ function base64ToInt16Array(base64: string): Int16Array {
   for (let i = 0; i < len; i += 1) {
     bytes[i] = binary.charCodeAt(i)
   }
-  return new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2))
+  return new Int16Array(
+    bytes.buffer,
+    bytes.byteOffset,
+    Math.floor(bytes.byteLength / 2),
+  )
 }
 
 function parseSampleRate(mimeType?: string): number {
@@ -120,6 +211,13 @@ function parseSampleRate(mimeType?: string): number {
   return 24000
 }
 
+function formatCloseDiagnostic(code?: number, reason?: string): string {
+  if (code && reason) return `Code ${code} — ${reason}`
+  if (code) return `Code WebSocket ${code}`
+  if (reason) return reason
+  return 'Fermeture WebSocket sans détail'
+}
+
 export interface LiveSessionCallbacks {
   onConnected?: () => void
   onDisconnected?: (reason?: string) => void
@@ -128,6 +226,12 @@ export interface LiveSessionCallbacks {
   onAiSpeakingChange?: (speaking: boolean) => void
   onTranscriptChunk?: (role: 'user' | 'model', text: string) => void
   onTurnComplete?: () => void
+}
+
+interface ConnectAttemptSpec {
+  model: string
+  apiVersion: 'v1beta' | 'v1alpha'
+  includeTranscriptions: boolean
 }
 
 export class GeminiLiveClient {
@@ -153,6 +257,92 @@ export class GeminiLiveClient {
     return this.session !== null
   }
 
+  private async trySingleConnect(
+    apiKey: string,
+    spec: ConnectAttemptSpec,
+    systemInstruction: string,
+  ): Promise<{
+    session?: Session
+    closeCode?: number
+    closeReason?: string
+    errorDetail?: string
+  }> {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { apiVersion: spec.apiVersion },
+    })
+
+    let closeCode: number | undefined
+    let closeReason: string | undefined
+    let setupCompleted = false
+
+    const config = {
+      responseModalities: [Modality.AUDIO],
+      systemInstruction: {
+        parts: [{ text: systemInstruction }],
+      },
+      ...(spec.includeTranscriptions
+        ? {
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+          }
+        : {}),
+    }
+
+    try {
+      const session = await ai.live.connect({
+        model: spec.model,
+        config,
+        callbacks: {
+          onopen: () => {
+            setupCompleted = true
+            this.callbacks.onConnected?.()
+          },
+          onmessage: (message: LiveServerMessage) => {
+            this.handleServerMessage(message)
+          },
+          onerror: (event: ErrorEvent) => {
+            // Do not overwrite an active setup retry or a real onclose reason
+            if (!setupCompleted || this.isClosing) return
+            if (closeCode || closeReason) return
+            const detail = event?.message?.trim()
+            if (detail && detail.toLowerCase() !== 'websocket error') {
+              this.callbacks.onError?.(
+                `Erreur Gemini Live (${spec.model}) : ${detail}`,
+              )
+            }
+          },
+          onclose: (event: CloseEvent) => {
+            closeCode = event?.code
+            closeReason = event?.reason?.trim() || undefined
+            if (setupCompleted && !this.isClosing) {
+              const diag = formatCloseDiagnostic(closeCode, closeReason)
+              if (closeCode && closeCode !== 1000) {
+                this.callbacks.onError?.(
+                  `Session Live interrompue (${spec.model} / ${spec.apiVersion}) : ${diag}`,
+                )
+              }
+              void this.disconnect(closeReason)
+            }
+          },
+        },
+      })
+
+      return { session }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Erreur WebSocket'
+      const diag =
+        closeCode || closeReason
+          ? formatCloseDiagnostic(closeCode, closeReason)
+          : msg
+      return {
+        closeCode,
+        closeReason,
+        errorDetail: diag,
+      }
+    }
+  }
+
   public async connect(
     systemInstruction: string,
     callbacks: LiveSessionCallbacks,
@@ -176,7 +366,6 @@ export class GeminiLiveClient {
     }
 
     try {
-      // 1. Request microphone with echo cancellation & noise suppression
       this.mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -200,7 +389,6 @@ export class GeminiLiveClient {
     }
 
     try {
-      // 2. Prepare AudioContexts (must be created/resumed during user gesture)
       this.captureCtx = new AudioContext()
       this.playbackCtx = new AudioContext({ sampleRate: 24000 })
       if (this.captureCtx.state === 'suspended') {
@@ -210,69 +398,97 @@ export class GeminiLiveClient {
         await this.playbackCtx.resume()
       }
 
-      // 3. Connect Gemini Live WebSocket via @google/genai (with automatic fallback chain)
+      // Auto-detect valid bidiGenerateContent models for this API key
+      const detected = await fetchAvailableLiveModels(apiKey)
       const preferredModel = getLiveModel()
-      const candidateModels = [
-        preferredModel,
-        ...LIVE_MODEL_SUGGESTIONS.filter((m) => m !== preferredModel),
-      ]
-      const ai = new GoogleGenAI({ apiKey })
 
-      let connectedModel = preferredModel
-      let lastConnectError: unknown = null
+      const orderedModels: string[] = []
+      const pushUnique = (m: string) => {
+        if (m && !orderedModels.includes(m)) orderedModels.push(m)
+      }
 
-      for (const candidate of candidateModels) {
-        try {
-          this.session = await ai.live.connect({
-            model: candidate,
-            config: {
-              responseModalities: [Modality.AUDIO],
-              systemInstruction,
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-            },
-            callbacks: {
-              onopen: () => {
-                this.callbacks.onConnected?.()
-              },
-              onmessage: (message: LiveServerMessage) => {
-                this.handleServerMessage(message)
-              },
-              onerror: (event: ErrorEvent) => {
-                const detail = event?.message || 'Erreur de connexion Gemini Live.'
-                this.callbacks.onError?.(
-                  `Erreur Gemini Live (${candidate}) : ${detail}. Vérifiez votre clé ou le modèle Live dans Paramètres.`,
-                )
-              },
-              onclose: (event: CloseEvent) => {
-                if (!this.isClosing) {
-                  const reason = event?.reason?.trim()
-                  if (reason) {
-                    this.callbacks.onError?.(
-                      `Session Live fermée (${candidate}) : ${reason}`,
-                    )
-                  }
-                  void this.disconnect(reason)
-                }
-              },
-            },
-          })
-          connectedModel = candidate
-          if (connectedModel !== preferredModel) {
-            saveLiveModel(connectedModel)
-          }
-          break
-        } catch (err) {
-          lastConnectError = err
-          this.session = null
+      if (detected.ok && detected.models.length > 0) {
+        if (detected.models.includes(preferredModel)) {
+          pushUnique(preferredModel)
         }
+        for (const m of detected.models) pushUnique(m)
+        pushUnique(preferredModel)
+      } else {
+        pushUnique(preferredModel)
+        for (const m of LIVE_MODEL_SUGGESTIONS) pushUnique(m)
+      }
+
+      const primaryVersion: 'v1beta' | 'v1alpha' =
+        detected.apiVersionUsed ?? 'v1beta'
+      const secondaryVersion: 'v1beta' | 'v1alpha' =
+        primaryVersion === 'v1beta' ? 'v1alpha' : 'v1beta'
+
+      let lastDiagnostic = ''
+      let lastModelTried = orderedModels[0] ?? preferredModel
+
+      for (const candidateModel of orderedModels.slice(0, 4)) {
+        lastModelTried = candidateModel
+
+        // Attempt 1: primary API version with transcriptions enabled
+        const res1 = await this.trySingleConnect(
+          apiKey,
+          {
+            model: candidateModel,
+            apiVersion: primaryVersion,
+            includeTranscriptions: true,
+          },
+          systemInstruction,
+        )
+        if (res1.session) {
+          this.session = res1.session
+          if (candidateModel !== preferredModel) saveLiveModel(candidateModel)
+          break
+        }
+        lastDiagnostic = res1.errorDetail || lastDiagnostic
+
+        // Attempt 2: minimal setup (without transcriptions) on 1007 / 1008 or setup rejection
+        const res2 = await this.trySingleConnect(
+          apiKey,
+          {
+            model: candidateModel,
+            apiVersion: primaryVersion,
+            includeTranscriptions: false,
+          },
+          systemInstruction,
+        )
+        if (res2.session) {
+          this.session = res2.session
+          if (candidateModel !== preferredModel) saveLiveModel(candidateModel)
+          break
+        }
+        lastDiagnostic = res2.errorDetail || lastDiagnostic
+
+        // Attempt 3: alternate API version (v1alpha <-> v1beta) with minimal setup
+        const res3 = await this.trySingleConnect(
+          apiKey,
+          {
+            model: candidateModel,
+            apiVersion: secondaryVersion,
+            includeTranscriptions: false,
+          },
+          systemInstruction,
+        )
+        if (res3.session) {
+          this.session = res3.session
+          if (candidateModel !== preferredModel) saveLiveModel(candidateModel)
+          break
+        }
+        lastDiagnostic = res3.errorDetail || lastDiagnostic
       }
 
       if (!this.session) {
-        throw lastConnectError ?? new Error('Aucun modèle Live disponible.')
+        const msg = `Connexion Gemini Live refusée (${lastModelTried}) : ${lastDiagnostic || 'Aucun modèle Live compatible.'}`
+        callbacks.onError?.(msg)
+        await this.disconnect()
+        throw new Error(msg)
       }
 
-      // 4. Start inline AudioWorklet for 16kHz PCM capture
+      // Start inline AudioWorklet for 16kHz PCM capture
       const blob = new Blob([PCM16_WORKLET_CODE], {
         type: 'application/javascript',
       })
@@ -311,17 +527,17 @@ export class GeminiLiveClient {
       }
 
       source.connect(this.workletNode)
-      // Keep worklet graph alive without playing mic back to speakers
       const silentGain = this.captureCtx.createGain()
       silentGain.gain.value = 0
       this.workletNode.connect(silentGain)
       silentGain.connect(this.captureCtx.destination)
     } catch (err: unknown) {
-      const detail = err instanceof Error ? err.message : 'Erreur inconnue'
-      const msg = `Impossible de démarrer Gemini Live (${getLiveModel()}) : ${detail}. Vérifiez le modèle Live dans Paramètres.`
-      callbacks.onError?.(msg)
-      await this.disconnect()
-      throw new Error(msg)
+      if (!this.isClosing) {
+        const detail = err instanceof Error ? err.message : 'Erreur inconnue'
+        callbacks.onError?.(detail)
+        await this.disconnect()
+      }
+      throw err
     }
   }
 
@@ -374,23 +590,19 @@ export class GeminiLiveClient {
     const content = message.serverContent
     if (!content) return
 
-    // Instant barge-in interruption
     if (content.interrupted) {
       this.stopPlayback()
       return
     }
 
-    // Incoming user transcription
     if (content.inputTranscription?.text) {
       this.callbacks.onTranscriptChunk?.('user', content.inputTranscription.text)
     }
 
-    // Outgoing model transcription
     if (content.outputTranscription?.text) {
       this.callbacks.onTranscriptChunk?.('model', content.outputTranscription.text)
     }
 
-    // Outgoing PCM audio chunks
     const parts = content.modelTurn?.parts ?? []
     for (const part of parts) {
       const inline = part.inlineData

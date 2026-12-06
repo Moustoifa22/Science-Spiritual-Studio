@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   CheckCircle2,
   Cpu,
@@ -7,6 +7,7 @@ import {
   KeyRound,
   Loader2,
   Radio,
+  RefreshCw,
   Save,
   ShieldCheck,
   Trash2,
@@ -24,6 +25,7 @@ import {
   type GeminiConnectionTestResult,
 } from '../services/geminiService'
 import {
+  fetchAvailableLiveModels,
   getLiveModel,
   LIVE_MODEL_SUGGESTIONS,
   saveLiveModel,
@@ -52,8 +54,47 @@ export function SettingsView({ onApiKeyChange }: SettingsViewProps) {
   const [showKey, setShowKey] = useState(false)
   const [selectedModel, setSelectedModel] = useState<string>(() => getSelectedModel())
   const [liveModel, setLiveModel] = useState<string>(() => getLiveModel())
+  const [detectedLiveModels, setDetectedLiveModels] = useState<string[]>([])
+  const [isDetectingLive, setIsDetectingLive] = useState(false)
   const [liveModelNotice, setLiveModelNotice] = useState<string | null>(null)
   const [saveNotice, setSaveNotice] = useState<string | null>(null)
+
+  const handleDetectLiveModels = useCallback(async (silent = false) => {
+    const key = getApiKey()
+    if (!key) {
+      if (!silent) {
+        setLiveModelNotice('Enregistrez d’abord une clé API Gemini.')
+      }
+      return
+    }
+    setIsDetectingLive(true)
+    if (!silent) setLiveModelNotice(null)
+    try {
+      const res = await fetchAvailableLiveModels(key)
+      if (res.ok && res.models.length > 0) {
+        setDetectedLiveModels(res.models)
+        if (!res.models.includes(getLiveModel())) {
+          setLiveModel(res.models[0])
+          saveLiveModel(res.models[0])
+        }
+        if (!silent) {
+          setLiveModelNotice(
+            `${res.models.length} ${res.models.length > 1 ? 'modèles Live détectés' : 'modèle Live détecté'} (${res.apiVersionUsed}).`,
+          )
+        }
+      } else if (!silent) {
+        setLiveModelNotice(res.error || 'Aucun modèle Live détecté.')
+      }
+    } finally {
+      setIsDetectingLive(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (getApiKey()) {
+      void handleDetectLiveModels(true)
+    }
+  }, [handleDetectLiveModels])
   const [isTesting, setIsTesting] = useState(false)
   const [testResult, setTestResult] = useState<GeminiConnectionTestResult | null>(null)
 
@@ -272,14 +313,29 @@ export function SettingsView({ onApiKeyChange }: SettingsViewProps) {
 
           {/* Modèle Live (Voix temps réel) */}
           <div className="border-t border-white/10 pt-4">
-            <div className="mb-2 flex items-center gap-2">
-              <Radio className="h-4 w-4 text-emerald-400" />
-              <label
-                htmlFor="gemini-live-model-input"
-                className="text-xs font-medium text-slate-200"
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Radio className="h-4 w-4 text-emerald-400" />
+                <label
+                  htmlFor="gemini-live-model-input"
+                  className="text-xs font-medium text-slate-200"
+                >
+                  Modèle Live (Mentor vocal temps réel)
+                </label>
+              </div>
+              <button
+                type="button"
+                disabled={isDetectingLive}
+                onClick={() => void handleDetectLiveModels(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-300 transition-colors hover:bg-sky-500/20 disabled:opacity-50"
               >
-                Modèle Live (Mentor vocal temps réel)
-              </label>
+                {isDetectingLive ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" />
+                )}
+                <span>Détecter les modèles Live</span>
+              </button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <input
@@ -302,8 +358,15 @@ export function SettingsView({ onApiKeyChange }: SettingsViewProps) {
               </button>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-slate-500">Suggestions :</span>
-              {LIVE_MODEL_SUGGESTIONS.map((suggestion) => (
+              <span className="text-[11px] text-slate-500">
+                {detectedLiveModels.length > 0
+                  ? 'Détectés sur votre clé :'
+                  : 'Suggestions :'}
+              </span>
+              {(detectedLiveModels.length > 0
+                ? detectedLiveModels
+                : LIVE_MODEL_SUGGESTIONS
+              ).map((suggestion) => (
                 <button
                   key={suggestion}
                   type="button"
