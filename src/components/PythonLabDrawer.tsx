@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import html2canvas from 'html2canvas'
 import {
   AlertCircle,
   BookMarked,
@@ -30,6 +31,8 @@ import {
 import {
   fixPythonLabScript,
   generatePythonLabScript,
+  refinePythonLabScript,
+  type PythonLabAiMode,
 } from '../services/pythonLabAiService'
 import {
   BUILTIN_PYTHON_TEMPLATES,
@@ -43,8 +46,26 @@ import { MathMarkdown } from './MathMarkdown'
 
 export interface PythonLabDrawerProps {
   contextNote?: string
+  onCaptureSheet?: () => Promise<string | null>
   onInsertImage: (img: { src: string; width: number; height: number }) => void
   onClose: () => void
+}
+
+/**
+ * Convertit proprement les balises HTML parasites éventuelles en Markdown pur
+ * avant le rendu KaTeX pour ne jamais afficher de <br> ou <i> brut.
+ */
+function cleanExerciseMarkdown(raw: string): string {
+  if (!raw) return ''
+  return raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>\s*<p[^>]*>/gi, '\n\n')
+    .replace(/<(?:i|em)\b[^>]*>([\s\S]*?)<\/(?:i|em)>/gi, '*$1*')
+    .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '**$1**')
+    .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, '- $1\n')
+    .replace(/<\/?[a-z][a-z0-9]*(?:\s+[^>]*)?>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
 }
 
 function measurePngDataUrl(
@@ -58,7 +79,7 @@ function measurePngDataUrl(
         img.naturalWidth > maxWorldWidth ? maxWorldWidth / img.naturalWidth : 1
       resolve({
         width: Math.max(180, Math.round(img.naturalWidth * ratio)),
-        height: Math.max(120, Math.round(img.naturalHeight * ratio)),
+        height: Math.max(100, Math.round(img.naturalHeight * ratio)),
       })
     }
     img.onerror = () => resolve({ width: 480, height: 320 })
@@ -68,6 +89,7 @@ function measurePngDataUrl(
 
 export function PythonLabDrawer({
   contextNote,
+  onCaptureSheet,
   onInsertImage,
   onClose,
 }: PythonLabDrawerProps) {
@@ -76,10 +98,13 @@ export function PythonLabDrawer({
     getPyodideStatus(),
   )
 
-  // AI generation state
+  // AI generation & refinement state
   const [aiPrompt, setAiPrompt] = useState('')
-  const [aiKind, setAiKind] = useState<'schema' | 'exercise'>('schema')
+  const [aiMode, setAiMode] = useState<PythonLabAiMode>('graph3d')
+  const [noGraphExercise, setNoGraphExercise] = useState(false)
+  const [useSheetVision, setUseSheetVision] = useState(false)
   const [isGenerating, setIsGenerating] = useState(false)
+  const [isRefining, setIsRefining] = useState(false)
   const [aiError, setAiError] = useState<string | null>(null)
 
   // Script & execution state
@@ -99,7 +124,12 @@ export function PythonLabDrawer({
   const [result, setResult] = useState<PythonExecutionResult | null>(null)
   const [showSolution, setShowSolution] = useState(false)
   const [pinnedIdx, setPinnedIdx] = useState<number | null>(null)
+  const [isPinningStatement, setIsPinningStatement] = useState(false)
+  const [statementPinnedToast, setStatementPinnedToast] = useState(false)
   const [savedToast, setSavedToast] = useState(false)
+
+  // Hidden crisp light-mode clone node for high-DPI PNG statement capture
+  const statementCaptureRef = useRef<HTMLDivElement | null>(null)
 
   // Templates library state
   const [templates, setTemplates] = useState<PythonLabTemplate[]>(() =>
@@ -130,6 +160,15 @@ export function PythonLabDrawer({
     })
   }, [templates, kindFilter, subjectFilter])
 
+  const cleanStatement = useMemo(
+    () => cleanExerciseMarkdown(result?.exerciseData?.statement ?? ''),
+    [result?.exerciseData?.statement],
+  )
+  const cleanSolution = useMemo(
+    () => cleanExerciseMarkdown(result?.exerciseData?.solution ?? ''),
+    [result?.exerciseData?.solution],
+  )
+
   const executeCode = async (targetCode: string) => {
     if (!targetCode.trim() || isRunning) return
     setIsRunning(true)
@@ -143,25 +182,64 @@ export function PythonLabDrawer({
     }
   }
 
+  const captureSheetIfEnabled = async (): Promise<string | null> => {
+    if (!useSheetVision || !onCaptureSheet) return null
+    try {
+      return await onCaptureSheet()
+    } catch {
+      return null
+    }
+  }
+
   const handleGenerateAi = async () => {
-    if (!aiPrompt.trim() || isGenerating) return
+    if ((!aiPrompt.trim() && !useSheetVision) || isGenerating || isRefining) return
     setIsGenerating(true)
     setAiError(null)
     try {
-      const gen = await generatePythonLabScript(aiPrompt, aiKind, contextNote)
+      const sheetImageBase64 = await captureSheetIfEnabled()
+      const gen = await generatePythonLabScript({
+        prompt: aiPrompt,
+        mode: aiMode,
+        noGraph: aiMode === 'exercise' ? noGraphExercise : false,
+        contextNote,
+        sheetImageBase64,
+      })
       if (!gen.ok || !gen.code) {
         setAiError(gen.error || 'Impossible de générer le script.')
         return
       }
       setScriptTitle(gen.title || 'Script généré')
       setScriptSubject(gen.subject || 'Sciences')
-      setScriptKind(aiKind)
+      setScriptKind(aiMode === 'exercise' ? 'exercise' : 'schema')
       setCode(gen.code)
       setIsCodeExpanded(false)
       setActiveTab('studio')
       await executeCode(gen.code)
     } finally {
       setIsGenerating(false)
+    }
+  }
+
+  const handleRefineAi = async () => {
+    if (!aiPrompt.trim() || !code.trim() || isRefining || isGenerating) return
+    setIsRefining(true)
+    setAiError(null)
+    try {
+      const sheetImageBase64 = await captureSheetIfEnabled()
+      const refined = await refinePythonLabScript(
+        code,
+        aiPrompt,
+        sheetImageBase64,
+      )
+      if (!refined.ok || !refined.code) {
+        setAiError(refined.error || 'Impossible d’ajuster le script.')
+        return
+      }
+      setCode(refined.code)
+      setAiPrompt('')
+      await executeCode(refined.code)
+    } finally {
+      setIsRefining(false)
     }
   }
 
@@ -213,16 +291,58 @@ export function PythonLabDrawer({
     setTemplates(deletePythonTemplate(id))
   }
 
-  const handlePinFigure = async (dataUrl: string, idx: number) => {
+  const handlePinFigure = async (
+    dataUrl: string,
+    idx: number,
+    closeAfter = false,
+  ) => {
     const dims = await measurePngDataUrl(dataUrl)
     onInsertImage({ src: dataUrl, width: dims.width, height: dims.height })
     setPinnedIdx(idx)
     window.setTimeout(() => setPinnedIdx(null), 1800)
+    if (closeAfter) {
+      onClose()
+    }
+  }
+
+  const handlePinStatementAsPng = async (closeAfter = false) => {
+    const node = statementCaptureRef.current
+    if (!node || !result?.exerciseData || isPinningStatement) return
+    setIsPinningStatement(true)
+    try {
+      const canvas = await html2canvas(node, {
+        backgroundColor: '#FFFFFF',
+        scale: 2,
+        logging: false,
+        useCORS: true,
+      })
+      const dataUrl = canvas.toDataURL('image/png')
+      const maxWorldWidth = 540
+      const logicalW = canvas.width / 2
+      const logicalH = canvas.height / 2
+      const ratio = logicalW > maxWorldWidth ? maxWorldWidth / logicalW : 1
+      const width = Math.max(220, Math.round(logicalW * ratio))
+      const height = Math.max(80, Math.round(logicalH * ratio))
+      canvas.width = 0
+      canvas.height = 0
+
+      onInsertImage({ src: dataUrl, width, height })
+      setStatementPinnedToast(true)
+      window.setTimeout(() => setStatementPinnedToast(false), 1800)
+      if (closeAfter) {
+        onClose()
+      }
+    } catch {
+      setAiError('Impossible de capturer la carte d’énoncé en PNG.')
+    } finally {
+      setIsPinningStatement(false)
+    }
   }
 
   const hasExerciseData = Boolean(
     result?.exerciseData || code.includes('EXERCISE_DATA'),
   )
+  const isBusyAi = isGenerating || isRefining
 
   return (
     <aside
@@ -237,10 +357,10 @@ export function PythonLabDrawer({
           </div>
           <div className="min-w-0">
             <p className="text-[10px] font-semibold tracking-wider text-amber-300 uppercase">
-              Pyodide · numpy · matplotlib · sympy
+              Pyodide · 2D/3D · Schémas · Exos 0 token
             </p>
             <h2 className="truncate text-sm font-semibold text-slate-100">
-              Labo Python &amp; Générateurs
+              Labo Python Pro
             </h2>
           </div>
         </div>
@@ -287,68 +407,138 @@ export function PythonLabDrawer({
       <div className="flex-1 space-y-3.5 overflow-y-auto p-3.5">
         {activeTab === 'studio' ? (
           <>
-            {/* Barre de génération IA rapide (Éco-Tokens) */}
-            <div className="space-y-2 rounded-xl border border-white/10 bg-[#131A26] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="inline-flex rounded-lg border border-white/10 bg-[#0B0F17] p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setAiKind('schema')}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      aiKind === 'schema'
-                        ? 'bg-sky-500/20 text-sky-200'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    📊 Schéma
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAiKind('exercise')}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      aiKind === 'exercise'
-                        ? 'bg-amber-400/20 text-amber-200'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    🎲 Exo aléatoire
-                  </button>
-                </div>
-                <span className="text-[10px] text-slate-500">Éco-tokens</span>
-              </div>
-
-              <div className="flex items-end gap-2">
-                <textarea
-                  rows={2}
-                  value={aiPrompt}
-                  onChange={(e) => setAiPrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault()
-                      void handleGenerateAi()
-                    }
-                  }}
-                  disabled={isGenerating}
-                  placeholder={
-                    aiKind === 'schema'
-                      ? 'Ex. Diagramme de Bode d’un filtre passe-bas 1er ordre f_c = 1 kHz…'
-                      : 'Ex. Exo aléatoire sur un circuit RLC série ou une poutre encastrée…'
-                  }
-                  className="min-w-0 flex-1 resize-none rounded-xl border border-white/10 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/50 focus:outline-none disabled:opacity-60"
-                />
+            {/* Barre de génération / ajustement IA */}
+            <div className="space-y-2.5 rounded-xl border border-white/10 bg-[#131A26] p-3">
+              {/* 3 Modes : Graphe/3D | Schéma technique | Exo aléatoire */}
+              <div className="grid grid-cols-3 gap-1 rounded-lg border border-white/10 bg-[#0B0F17] p-0.5">
                 <button
                   type="button"
-                  disabled={isGenerating || !aiPrompt.trim()}
+                  onClick={() => setAiMode('graph3d')}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                    aiMode === 'graph3d'
+                      ? 'bg-sky-500/20 text-sky-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  📊 Graphe / 3D
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAiMode('schematic')}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                    aiMode === 'schematic'
+                      ? 'bg-violet-500/20 text-violet-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  ⚡ Schéma tech.
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAiMode('exercise')}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                    aiMode === 'exercise'
+                      ? 'bg-amber-400/20 text-amber-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  🎲 Exo aléatoire
+                </button>
+              </div>
+
+              {/* Options compactes : Sans graphique + Vision opt-in */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {aiMode === 'exercise' ? (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={noGraphExercise}
+                      onChange={(e) => setNoGraphExercise(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded accent-amber-400"
+                    />
+                    <span>Sans graphique (calcul pur)</span>
+                  </label>
+                ) : (
+                  <span className="text-[10px] text-slate-500">
+                    {aiMode === 'schematic'
+                      ? 'Circuits Élec, Thermo, RDM (patches)'
+                      : 'Courbes 2D ou surfaces 3D (mplot3d)'}
+                  </span>
+                )}
+
+                {onCaptureSheet && (
+                  <button
+                    type="button"
+                    onClick={() => setUseSheetVision((prev) => !prev)}
+                    aria-pressed={useSheetVision}
+                    title="Envoyer une capture légère de ta feuille à Gemini (désactivé par défaut pour économiser les tokens)"
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                      useSheetVision
+                        ? 'border-sky-400/45 bg-sky-500/18 text-sky-200'
+                        : 'border-white/10 bg-[#0B0F17] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Eye className="h-3 w-3" />
+                    <span>
+                      {useSheetVision ? 'Feuille vue ✓' : 'Voir ma feuille'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {/* Champ texte + Boutons Nouveau / Ajuster */}
+              <textarea
+                rows={2}
+                value={aiPrompt}
+                onChange={(e) => setAiPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    void handleGenerateAi()
+                  }
+                }}
+                disabled={isBusyAi}
+                placeholder={
+                  aiMode === 'schematic'
+                    ? 'Ex. Circuit RLC série avec flèches U_C, U_L et I… (ou consigne d’ajustement)'
+                    : aiMode === 'exercise'
+                      ? 'Ex. Exo aléatoire sur une équation différentielle 1er ordre… (ou « rends-le plus dur »)'
+                      : 'Ex. Surface 3D potentiel électrique ou diagramme de Bode…'
+                }
+                className="w-full resize-none rounded-xl border border-white/10 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/50 focus:outline-none disabled:opacity-60"
+              />
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isBusyAi || (!aiPrompt.trim() && !useSheetVision)}
                   onClick={() => void handleGenerateAi()}
-                  className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-45"
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-45"
                 >
                   {isGenerating ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Sparkles className="h-3.5 w-3.5" />
                   )}
-                  <span>Générer</span>
+                  <span>Nouveau</span>
                 </button>
+
+                {code.trim().length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isBusyAi || !aiPrompt.trim()}
+                    onClick={() => void handleRefineAi()}
+                    title="Modifier le script actuel de façon ciblée sans tout régénérer"
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-200 transition-colors hover:bg-sky-500/25 disabled:opacity-45"
+                  >
+                    {isRefining ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Wrench className="h-3.5 w-3.5" />
+                    )}
+                    <span>Ajuster ce code</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -377,7 +567,7 @@ export function PythonLabDrawer({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={isRunning || isGenerating}
+                  disabled={isRunning || isBusyAi}
                   onClick={() => void executeCode(code)}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-50"
                 >
@@ -489,42 +679,74 @@ export function PythonLabDrawer({
                       alt={`Figure Python ${idx + 1}`}
                       className="block h-auto w-full object-contain"
                     />
-                    <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-[#0E1420] px-3 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-[#0E1420] px-3 py-2">
                       <span className="text-[11px] text-slate-400">
                         Figure #{idx + 1} (PNG 150 DPI)
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => void handlePinFigure(imgUrl, idx)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
-                      >
-                        <Pin className="h-3.5 w-3.5" />
-                        {pinnedIdx === idx
-                          ? 'Collé sur la feuille ✓'
-                          : 'Coller sur la feuille'}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handlePinFigure(imgUrl, idx, false)}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
+                        >
+                          <Pin className="h-3.5 w-3.5" />
+                          {pinnedIdx === idx
+                            ? 'Collé ✓'
+                            : 'Coller sur la feuille'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ))}
               </div>
             )}
 
-            {/* Carte Exercice aléatoire (EXERCISE_DATA) */}
+            {/* Carte Exercice aléatoire (EXERCISE_DATA) + Coller l'énoncé en PNG */}
             {result?.exerciseData && (
               <div className="space-y-3 rounded-xl border border-amber-400/25 bg-[#131A26] p-4">
-                <div className="flex items-center gap-2">
-                  <Dices className="h-4 w-4 text-amber-300" />
-                  <h3 className="text-sm font-semibold text-amber-200">
-                    {result.exerciseData.title}
-                  </h3>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Dices className="h-4 w-4 shrink-0 text-amber-300" />
+                    <h3 className="text-sm font-semibold text-amber-200">
+                      {cleanExerciseMarkdown(result.exerciseData.title)}
+                    </h3>
+                  </div>
                 </div>
 
                 <MathMarkdown
-                  content={result.exerciseData.statement}
+                  content={cleanStatement}
                   className="text-xs text-slate-200"
                 />
 
-                {result.exerciseData.solution && (
+                {/* Boutons Coller l'énoncé sur la feuille (PNG haute netteté sans correction) */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={isPinningStatement}
+                    onClick={() => void handlePinStatementAsPng(false)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-50"
+                  >
+                    {isPinningStatement ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Pin className="h-3.5 w-3.5" />
+                    )}
+                    {statementPinnedToast
+                      ? 'Énoncé collé ✓'
+                      : "Coller l'énoncé sur la feuille"}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isPinningStatement}
+                    onClick={() => void handlePinStatementAsPng(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/22 disabled:opacity-50"
+                  >
+                    Coller &amp; travailler
+                  </button>
+                </div>
+
+                {cleanSolution && (
                   <div className="border-t border-white/10 pt-2.5">
                     <button
                       type="button"
@@ -547,7 +769,7 @@ export function PythonLabDrawer({
                     {showSolution && (
                       <div className="mt-3 rounded-xl border border-emerald-400/20 bg-[#0B0F17]/80 p-3">
                         <MathMarkdown
-                          content={result.exerciseData.solution}
+                          content={cleanSolution}
                           className="text-xs text-slate-200"
                         />
                       </div>
@@ -588,7 +810,7 @@ export function PythonLabDrawer({
                   {k === 'all'
                     ? 'Tous'
                     : k === 'schema'
-                      ? '📊 Schémas'
+                      ? '📊 Schémas / 3D'
                       : '🎲 Exos aléatoires'}
                 </button>
               ))}
@@ -666,6 +888,51 @@ export function PythonLabDrawer({
           </div>
         )}
       </div>
+
+      {/* Nœud hors-écran fond blanc haute netteté pour capturer l'énoncé seul en PNG */}
+      {result?.exerciseData && (
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: '-9999px',
+            top: 0,
+            width: '540px',
+            pointerEvents: 'none',
+          }}
+        >
+          <div
+            ref={statementCaptureRef}
+            style={{
+              backgroundColor: '#FFFFFF',
+              color: '#0F172A',
+              border: '1.5px solid #CBD5E1',
+              borderRadius: '14px',
+              padding: '18px 22px',
+              fontFamily: 'ui-sans-serif, system-ui, -apple-system, sans-serif',
+            }}
+          >
+            <div
+              style={{
+                fontSize: '15px',
+                fontWeight: 700,
+                color: '#0F172A',
+                marginBottom: '10px',
+                paddingBottom: '8px',
+                borderBottom: '1px solid #E2E8F0',
+              }}
+            >
+              {cleanExerciseMarkdown(result.exerciseData.title)}
+            </div>
+            <div style={{ fontSize: '13.5px', lineHeight: 1.55, color: '#1E293B' }}>
+              <MathMarkdown
+                content={cleanStatement}
+                className="text-[13.5px] text-slate-900 [&_*]:text-slate-900"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   )
 }

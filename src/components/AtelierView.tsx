@@ -1293,6 +1293,30 @@ export function AtelierView({
     }
   }
 
+  const captureCompressedSheetForPythonLab = useCallback(async (): Promise<
+    string | null
+  > => {
+    const page = activePageRef.current
+    if (page) {
+      try {
+        const rendered = await renderAtelierPageToDataUrl(page, {
+          maxDimension: 1280,
+          targetScale: 1.5,
+          format: 'jpeg',
+          jpegQuality: 0.75,
+        })
+        const idx = rendered.dataUrl.indexOf(',')
+        return idx !== -1 ? rendered.dataUrl.slice(idx + 1) : rendered.dataUrl
+      } catch {
+        // Fallback to direct canvas export
+      }
+    }
+    const raw = whiteboardRef.current?.exportPngBase64() ?? null
+    if (!raw) return null
+    const idx = raw.indexOf(',')
+    return idx !== -1 ? raw.slice(idx + 1) : raw
+  }, [])
+
   const handleInsertScientificStamp = (stampId: ScientificStampId) => {
     try {
       const isDark = PAPER_THEMES[paperColor].isDark
@@ -2860,6 +2884,7 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
                 ? `${activeSession.title} — ${activeSession.challenge.title}`
                 : userNote
             }
+            onCaptureSheet={captureCompressedSheetForPythonLab}
             onInsertImage={(img) => {
               whiteboardRef.current?.insertImage(img)
               setTool('lasso')
@@ -3633,6 +3658,7 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
               ? `${activeSession.title} — ${activeSession.challenge.title}`
               : userNote
           }
+          onCaptureSheet={captureCompressedSheetForPythonLab}
           onInsertImage={(img) => {
             whiteboardRef.current?.insertImage(img)
             setTool('lasso')

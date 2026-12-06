@@ -201,6 +201,118 @@ EXERCISE_DATA = {
     ),
 }`,
   },
+  {
+    id: 'builtin-elec-pont-diviseur',
+    title: 'Schéma Électrique — Pont diviseur R-R aléatoire',
+    kind: 'exercise',
+    subject: 'Électricité',
+    createdAt: 4,
+    isBuiltIn: true,
+    code: `import random
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+
+# Tirage aléatoire de valeurs réalistes (0 token !)
+E = random.choice([5, 9, 12, 15, 24])           # V
+R1 = random.choice([100, 220, 330, 470, 680, 1000])  # Ohm
+R2 = random.choice([100, 220, 330, 470, 680, 1000])  # Ohm
+
+I_mA = (E / (R1 + R2)) * 1000.0
+U_R2 = E * R2 / (R1 + R2)
+P_R2_mW = (U_R2**2 / R2) * 1000.0
+
+fig, ax = plt.subplots(figsize=(6.4, 4.2))
+ax.set_aspect('equal')
+ax.axis('off')
+
+# Fils du circuit fermé
+wire_color = '#0F172A'
+ax.plot([1, 1, 2.5], [1, 4, 4], color=wire_color, lw=2.2)     # Haut gauche -> R1
+ax.plot([4.5, 6, 6], [4, 4, 3.2], color=wire_color, lw=2.2)   # R1 -> R2
+ax.plot([6, 6, 1, 1], [1.2, 0.6, 0.6, 1], color=wire_color, lw=2.2)  # Retour masse
+
+# Source de tension E (cercle à gauche)
+src = patches.Circle((1, 2.3), 0.55, facecolor='#EFF6FF', edgecolor='#1D4ED8', lw=2.2, zorder=4)
+ax.add_patch(src)
+ax.plot([1, 1], [1, 1.75], color=wire_color, lw=2.2)
+ax.plot([1, 1], [2.85, 4], color=wire_color, lw=2.2)
+ax.text(1, 2.55, '+', ha='center', va='center', fontsize=12, fontweight='bold', color='#1D4ED8', zorder=5)
+ax.text(1, 2.02, '−', ha='center', va='center', fontsize=12, fontweight='bold', color='#1D4ED8', zorder=5)
+ax.text(0.15, 2.3, f'E = {E} V', ha='right', va='center', fontsize=10.5, fontweight='bold', color='#1E3A8A')
+
+# Résistance R1 (horizontale en haut)
+r1_box = patches.Rectangle((2.5, 3.7), 2.0, 0.6, facecolor='#FEF3C7', edgecolor='#B45309', lw=2.0, zorder=4)
+ax.add_patch(r1_box)
+ax.text(3.5, 4.0, f'R1 = {R1} Ω', ha='center', va='center', fontsize=9.5, fontweight='bold', color='#92400E', zorder=5)
+
+# Résistance R2 (verticale à droite)
+r2_box = patches.Rectangle((5.7, 1.2), 0.6, 2.0, facecolor='#DCFCE7', edgecolor='#15803D', lw=2.0, zorder=4)
+ax.add_patch(r2_box)
+ax.text(6.6, 2.2, f'R2 = {R2} Ω', ha='left', va='center', fontsize=9.5, fontweight='bold', color='#166534')
+
+# Flèche courant I
+ax.annotate('', xy=(2.2, 4.0), xytext=(1.4, 4.0), arrowprops=dict(arrowstyle='-|>', color='#DC2626', lw=2.2))
+ax.text(1.8, 4.32, 'I', ha='center', fontsize=11, fontweight='bold', color='#DC2626')
+
+# Flèche tension U_R2 (convention récepteur)
+ax.annotate('', xy=(5.25, 3.25), xytext=(5.25, 1.15), arrowprops=dict(arrowstyle='-|>', color='#0284C7', lw=2.0))
+ax.text(4.95, 2.2, r'$U_{R2}$', ha='right', va='center', fontsize=11, fontweight='bold', color='#0369A1')
+
+ax.set_xlim(-1.1, 8.2)
+ax.set_ylim(0.1, 4.9)
+ax.set_title('Pont diviseur de tension — Circuit série R1 / R2', fontsize=11, fontweight='bold')
+
+EXERCISE_DATA = {
+    "title": f"Pont diviseur (E = {E} V, R1 = {R1} Ω, R2 = {R2} Ω)",
+    "statement": (
+        f"On considère le circuit série ci-dessus alimenté par un générateur de tension idéale $E = {E}\\,\\mathrm{{V}}$ "
+        f"avec $R_1 = {R1}\\,\\Omega$ et $R_2 = {R2}\\,\\Omega$.\\n\\n"
+        "1. Calculer l'intensité $I$ du courant dans la maille (en $\\mathrm{mA}$).\\n"
+        "2. Déterminer la tension $U_{R2}$ aux bornes de $R_2$ par le pont diviseur.\\n"
+        "3. Calculer la puissance $P_{R2}$ dissipée par effet Joule dans $R_2$ (en $\\mathrm{mW}$)."
+    ),
+    "solution": (
+        f"**1. Loi des mailles / Loi d'Ohm :**\\n"
+        f"$$I = \\frac{{E}}{{R_1 + R_2}} = \\frac{{{E}}}{{{R1} + {R2}}} = {I_mA:.2f}\\,\\mathrm{{mA}}$$\\n\\n"
+        f"**2. Tension $U_{{R2}}$ (pont diviseur) :**\\n"
+        f"$$U_{{R2}} = E \\cdot \\frac{{R_2}}{{R_1 + R_2}} = {E} \\times \\frac{{{R2}}}{{{R1 + R2}}} = {U_R2:.2f}\\,\\mathrm{{V}}$$\\n\\n"
+        f"**3. Puissance dissipée dans $R_2$ :**\\n"
+        f"$$P_{{R2}} = \\frac{{U_{{R2}}^2}}{{R_2}} = {P_R2_mW:.1f}\\,\\mathrm{{mW}}$$"
+    ),
+}`,
+  },
+  {
+    id: 'builtin-3d-champ-thermique',
+    title: 'Surface 3D — Champ thermique 2D T(x, y)',
+    kind: 'schema',
+    subject: 'Thermodynamique',
+    createdAt: 5,
+    isBuiltIn: true,
+    code: `import numpy as np
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+
+# Champ de température stationnaire sur une plaque chauffée au centre
+x = np.linspace(-2.0, 2.0, 60)
+y = np.linspace(-2.0, 2.0, 60)
+X, Y = np.meshgrid(x, y)
+T_amb = 20.0
+T = T_amb + 65.0 * np.exp(-0.55 * (X**2 + Y**2)) + 10.0 * np.cos(0.9 * X) * np.exp(-0.3 * Y**2)
+
+fig = plt.figure(figsize=(6.8, 4.8))
+ax = fig.add_subplot(111, projection='3d')
+surf = ax.plot_surface(X, Y, T, cmap='viridis', edgecolor='none', alpha=0.94, antialiased=True)
+
+cbar = fig.colorbar(surf, ax=ax, shrink=0.62, pad=0.08)
+cbar.set_label('Température T (°C)', fontsize=9.5)
+
+ax.set_xlabel('x (m)', fontsize=9.5, labelpad=6)
+ax.set_ylabel('y (m)', fontsize=9.5, labelpad=6)
+ax.set_zlabel('T (°C)', fontsize=9.5, labelpad=6)
+ax.set_title('Diffusion thermique 2D — Surface T(x, y)', fontsize=11, fontweight='bold', pad=10)
+ax.view_init(elev=28, azim=-50)
+print(f"T_max = {T.max():.1f} °C | T_min = {T.min():.1f} °C")`,
+  },
 ]
 
 function loadUserTemplates(): PythonLabTemplate[] {
