@@ -29,6 +29,7 @@ import {
   Highlighter,
   ImagePlus,
   Lasso,
+  LayoutGrid,
   Lightbulb,
   Link2,
   Loader2,
@@ -43,6 +44,7 @@ import {
   Radio,
   Redo2,
   Ruler,
+  Scissors,
   Settings,
   Shapes,
   Shield,
@@ -69,11 +71,13 @@ import {
   createPage,
   deleteNotebook,
   deletePage,
+  duplicatePage,
   initAtelierDb,
   listNotebooks,
   listPages,
   NOTEBOOK_COLORS,
   renameNotebook,
+  reorderPages,
   updatePageContent,
   type AtelierNotebook,
   type AtelierPage,
@@ -101,10 +105,13 @@ import {
   StrokeSizeControl,
 } from './AtelierColorPalette'
 import { MathMarkdown } from './MathMarkdown'
+import { PageThumbnailsModal } from './PageThumbnailsModal'
 import {
   PAPER_THEMES,
   WhiteboardCanvas,
+  type EraserMode,
   type LassoAiAction,
+  type StylusButtonAction,
   type WhiteboardBackground,
   type WhiteboardCanvasHandle,
   type WhiteboardHistoryState,
@@ -202,6 +209,7 @@ export function AtelierView({
   const pdfImportTargetRef = useRef<'new-notebook' | 'append-active'>('new-notebook')
   const paperMenuRef = useRef<HTMLDivElement | null>(null)
   const shapeMenuRef = useRef<HTMLDivElement | null>(null)
+  const eraserMenuRef = useRef<HTMLDivElement | null>(null)
   const pdfMenuRef = useRef<HTMLDivElement | null>(null)
 
   // Context banner state
@@ -228,8 +236,10 @@ export function AtelierView({
   const [isFloatingToolbarCollapsed, setIsFloatingToolbarCollapsed] = useState(false)
   const [isMentorDrawerOpen, setIsMentorDrawerOpen] = useState(false)
   const [isShapeMenuOpen, setIsShapeMenuOpen] = useState(false)
+  const [isEraserMenuOpen, setIsEraserMenuOpen] = useState(false)
   const [isPaperMenuOpen, setIsPaperMenuOpen] = useState(false)
   const [isPdfMenuOpen, setIsPdfMenuOpen] = useState(false)
+  const [isThumbnailsOpen, setIsThumbnailsOpen] = useState(false)
   const [pdfStatus, setPdfStatus] = useState<string | null>(null)
 
   // Dexie Notebooks & Multi-page state
@@ -281,6 +291,25 @@ export function AtelierView({
   const [highlighterSize, setHighlighterSize] = useState<number>(16)
 
   const [shapeType, setShapeType] = useState<ShapeKind>('line')
+  const [eraserMode, setEraserMode] = useState<EraserMode>(() => {
+    try {
+      return localStorage.getItem('atelier_eraser_mode') === 'partial'
+        ? 'partial'
+        : 'stroke'
+    } catch {
+      return 'stroke'
+    }
+  })
+  const [stylusButtonAction, setStylusButtonAction] =
+    useState<StylusButtonAction>(() => {
+      try {
+        return localStorage.getItem('atelier_stylus_button_action') === 'lasso'
+          ? 'lasso'
+          : 'eraser'
+      } catch {
+        return 'eraser'
+      }
+    })
   const [penOnly, setPenOnly] = useState(true)
   const [showRuler, setShowRuler] = useState(false)
   const [showProtractor, setShowProtractor] = useState(false)
@@ -332,19 +361,23 @@ export function AtelierView({
       if (isShapeMenuOpen && shapeMenuRef.current && !shapeMenuRef.current.contains(target)) {
         setIsShapeMenuOpen(false)
       }
+      if (isEraserMenuOpen && eraserMenuRef.current && !eraserMenuRef.current.contains(target)) {
+        setIsEraserMenuOpen(false)
+      }
       if (isPdfMenuOpen && pdfMenuRef.current && !pdfMenuRef.current.contains(target)) {
         setIsPdfMenuOpen(false)
       }
     }
     window.addEventListener('pointerdown', handleOutside)
     return () => window.removeEventListener('pointerdown', handleOutside)
-  }, [isPaperMenuOpen, isShapeMenuOpen, isPdfMenuOpen])
+  }, [isPaperMenuOpen, isShapeMenuOpen, isEraserMenuOpen, isPdfMenuOpen])
 
   const toggleFullscreenWithBrowser = useCallback(
     (forceNext?: boolean) => {
       const next = forceNext !== undefined ? forceNext : !isFullscreen
       onToggleFullscreen(next)
       setIsShapeMenuOpen(false)
+      setIsEraserMenuOpen(false)
       setIsPaperMenuOpen(false)
       try {
         if (next && !document.fullscreenElement) {
@@ -633,6 +666,45 @@ export function AtelierView({
         Math.max(0, activePageIndex - 1),
         updatedPages.length - 1,
       )
+      setActivePageId(updatedPages[nextIndex].id)
+      syncPageAppearance(updatedPages[nextIndex])
+    }
+  }
+
+  const handleSelectPageById = async (pageId: string) => {
+    const target = pages.find((pg) => pg.id === pageId)
+    if (!target || target.id === activePageId) return
+    await flushPendingSave()
+    setActivePageId(target.id)
+    syncPageAppearance(target)
+  }
+
+  const handleDuplicatePageById = async (pageId: string) => {
+    await flushPendingSave()
+    const result = await duplicatePage(pageId)
+    if (!result) return
+    setPages(result.pages)
+    const created = result.pages.find((pg) => pg.id === result.duplicatedPageId)
+    if (created) {
+      setActivePageId(created.id)
+      syncPageAppearance(created)
+    }
+  }
+
+  const handleReorderPages = async (orderedIds: string[]) => {
+    if (!activeNotebookId) return
+    await flushPendingSave()
+    const updated = await reorderPages(activeNotebookId, orderedIds)
+    setPages(updated)
+  }
+
+  const handleDeletePageById = async (pageId: string) => {
+    await flushPendingSave()
+    const prevIdx = pages.findIndex((pg) => pg.id === pageId)
+    const updatedPages = await deletePage(pageId)
+    setPages(updatedPages)
+    if (pageId === activePageId && updatedPages.length > 0) {
+      const nextIndex = Math.min(Math.max(0, prevIdx - 1), updatedPages.length - 1)
       setActivePageId(updatedPages[nextIndex].id)
       syncPageAppearance(updatedPages[nextIndex])
     }
@@ -1652,22 +1724,97 @@ export function AtelierView({
             <Lasso className="h-3.5 w-3.5" />
           </button>
 
-          <button
-            type="button"
-            title="Gomme (efface les traits touchés)"
-            aria-label="Gomme"
-            onClick={() => {
-              setTool('eraser')
-              setIsShapeMenuOpen(false)
-            }}
-            className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
-              tool === 'eraser'
-                ? 'bg-rose-500/20 text-rose-300'
-                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-            }`}
-          >
-            <Eraser className="h-3.5 w-3.5" />
-          </button>
+          {/* Gomme avec double mode (Trait entier / Gomme partielle) */}
+          <div ref={eraserMenuRef} className="relative">
+            <button
+              type="button"
+              title={
+                eraserMode === 'partial'
+                  ? 'Gomme partielle (coupe un morceau d’axe ou de courbe) — cliquer pour changer de mode'
+                  : 'Gomme trait entier (efface tout le trait touché) — cliquer pour changer de mode'
+              }
+              aria-label="Gomme"
+              onClick={() => {
+                if (tool === 'eraser') {
+                  setIsEraserMenuOpen((prev) => !prev)
+                } else {
+                  setTool('eraser')
+                }
+                setIsShapeMenuOpen(false)
+                setIsPaperMenuOpen(false)
+              }}
+              className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
+                tool === 'eraser'
+                  ? 'bg-rose-500/20 text-rose-300'
+                  : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+              }`}
+            >
+              {eraserMode === 'partial' ? (
+                <Scissors className="h-3.5 w-3.5" />
+              ) : (
+                <Eraser className="h-3.5 w-3.5" />
+              )}
+              <ChevronDown className="h-3 w-3 opacity-70" />
+            </button>
+
+            {isEraserMenuOpen && (
+              <div className="absolute top-9 right-0 z-50 w-56 rounded-xl border border-white/15 bg-[#0E1420] p-1.5 shadow-2xl backdrop-blur-md sm:left-0 sm:right-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEraserMode('stroke')
+                    setTool('eraser')
+                    setIsEraserMenuOpen(false)
+                    try {
+                      localStorage.setItem('atelier_eraser_mode', 'stroke')
+                    } catch {
+                      // ignore storage error
+                    }
+                  }}
+                  className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                    eraserMode === 'stroke'
+                      ? 'bg-rose-500/20 text-rose-200'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <Eraser className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <div>
+                    <div className="font-medium">Trait entier</div>
+                    <div className="text-[10px] text-slate-400">
+                      Efface tout le trait touché (rapide)
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEraserMode('partial')
+                    setTool('eraser')
+                    setIsEraserMenuOpen(false)
+                    try {
+                      localStorage.setItem('atelier_eraser_mode', 'partial')
+                    } catch {
+                      // ignore storage error
+                    }
+                  }}
+                  className={`mt-1 flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                    eraserMode === 'partial'
+                      ? 'bg-rose-500/20 text-rose-200'
+                      : 'text-slate-300 hover:bg-white/5'
+                  }`}
+                >
+                  <Scissors className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <div>
+                    <div className="font-medium">Gomme partielle</div>
+                    <div className="text-[10px] text-slate-400">
+                      Coupe un morceau d&apos;axe ou de courbe
+                    </div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Palette 4 slots personnalisables (Stylo/Formes vs Surligneur) */}
@@ -1885,6 +2032,40 @@ export function AtelierView({
             }`}
           />
         </button>
+
+        {/* Bouton latéral du stylet / gomme arrière -> Gomme ou Lasso temporaire */}
+        <button
+          type="button"
+          onClick={() => {
+            const next: StylusButtonAction =
+              stylusButtonAction === 'eraser' ? 'lasso' : 'eraser'
+            setStylusButtonAction(next)
+            try {
+              localStorage.setItem('atelier_stylus_button_action', next)
+            } catch {
+              // ignore storage error
+            }
+          }}
+          title={`Bouton latéral du stylet / gomme arrière : passe temporairement en ${
+            stylusButtonAction === 'eraser' ? 'Gomme' : 'Lasso'
+          } tant qu'il est maintenu (cliquer pour basculer)`}
+          className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+            stylusButtonAction === 'eraser'
+              ? 'border-rose-400/35 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+              : 'border-violet-400/35 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20'
+          }`}
+        >
+          {stylusButtonAction === 'eraser' ? (
+            <Eraser className="h-3.5 w-3.5" />
+          ) : (
+            <Lasso className="h-3.5 w-3.5" />
+          )}
+          {!compact && (
+            <span className="hidden xl:inline">
+              Bouton : {stylusButtonAction === 'eraser' ? 'Gomme' : 'Lasso'}
+            </span>
+          )}
+        </button>
       </>
     )
   }
@@ -1909,6 +2090,8 @@ export function AtelierView({
               background={background}
               paperColor={paperColor}
               penOnly={penOnly}
+              eraserMode={eraserMode}
+              stylusButtonAction={stylusButtonAction}
               showRuler={showRuler}
               showProtractor={showProtractor}
               onHistoryChange={handleHistoryChange}
@@ -1986,10 +2169,23 @@ export function AtelierView({
                   >
                     <ChevronLeft className="h-3.5 w-3.5" />
                   </button>
-                  <span className="px-1 font-mono text-[11px] text-slate-200">
-                    {activePageIndex >= 0 ? activePageIndex + 1 : 1}/
-                    {Math.max(1, pages.length)}
-                  </span>
+                  <button
+                    type="button"
+                    title="Vue miniatures des pages"
+                    aria-label="Vue miniatures des pages"
+                    disabled={!dbReady}
+                    onClick={async () => {
+                      await flushPendingSave()
+                      setIsThumbnailsOpen(true)
+                    }}
+                    className="flex items-center gap-1 rounded-lg px-1.5 py-1 font-mono text-[11px] text-slate-200 transition-colors hover:bg-white/10 hover:text-emerald-300"
+                  >
+                    <LayoutGrid className="h-3 w-3 text-emerald-400" />
+                    <span>
+                      {activePageIndex >= 0 ? activePageIndex + 1 : 1}/
+                      {Math.max(1, pages.length)}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     aria-label="Page suivante"
@@ -2184,6 +2380,20 @@ export function AtelierView({
             </aside>
           )}
         </div>
+
+        {isThumbnailsOpen && activeNotebook && (
+          <PageThumbnailsModal
+            notebookTitle={activeNotebook.title}
+            pages={pages}
+            activePageId={activePageId}
+            onSelectPage={(id) => void handleSelectPageById(id)}
+            onAddPage={() => void handleAddPage()}
+            onDuplicatePage={(id) => void handleDuplicatePageById(id)}
+            onReorderPages={(ids) => void handleReorderPages(ids)}
+            onDeletePage={(id) => void handleDeletePageById(id)}
+            onClose={() => setIsThumbnailsOpen(false)}
+          />
+        )}
       </div>
     )
   }
@@ -2279,10 +2489,23 @@ export function AtelierView({
               >
                 <ChevronLeft className="h-4 w-4" />
               </button>
-              <span className="px-2.5 font-mono text-xs text-slate-200">
-                Page {activePageIndex >= 0 ? activePageIndex + 1 : 1} /{' '}
-                {Math.max(1, pages.length)}
-              </span>
+              <button
+                type="button"
+                title="Ouvrir la grille des miniatures"
+                aria-label="Ouvrir la grille des miniatures"
+                disabled={!dbReady}
+                onClick={async () => {
+                  await flushPendingSave()
+                  setIsThumbnailsOpen(true)
+                }}
+                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-xs text-slate-200 transition-colors hover:bg-white/10 hover:text-emerald-300"
+              >
+                <LayoutGrid className="h-3.5 w-3.5 text-emerald-400" />
+                <span>
+                  Page {activePageIndex >= 0 ? activePageIndex + 1 : 1} /{' '}
+                  {Math.max(1, pages.length)}
+                </span>
+              </button>
               <button
                 type="button"
                 title="Page suivante"
@@ -2747,6 +2970,8 @@ export function AtelierView({
                   background={background}
                   paperColor={paperColor}
                   penOnly={penOnly}
+                  eraserMode={eraserMode}
+                  stylusButtonAction={stylusButtonAction}
                   showRuler={showRuler}
                   showProtractor={showProtractor}
                   onHistoryChange={handleHistoryChange}
@@ -2847,6 +3072,20 @@ export function AtelierView({
           {renderMentorPanelContent()}
         </section>
       </div>
+
+      {isThumbnailsOpen && activeNotebook && (
+        <PageThumbnailsModal
+          notebookTitle={activeNotebook.title}
+          pages={pages}
+          activePageId={activePageId}
+          onSelectPage={(id) => void handleSelectPageById(id)}
+          onAddPage={() => void handleAddPage()}
+          onDuplicatePage={(id) => void handleDuplicatePageById(id)}
+          onReorderPages={(ids) => void handleReorderPages(ids)}
+          onDeletePage={(id) => void handleDeletePageById(id)}
+          onClose={() => setIsThumbnailsOpen(false)}
+        />
+      )}
     </div>
   )
 }

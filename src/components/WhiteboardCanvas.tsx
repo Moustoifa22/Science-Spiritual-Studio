@@ -45,6 +45,8 @@ import type {
 } from '../services/atelierDb'
 
 export type WhiteboardTool = 'pen' | 'highlighter' | 'shape' | 'lasso' | 'eraser'
+export type EraserMode = 'stroke' | 'partial'
+export type StylusButtonAction = 'eraser' | 'lasso'
 export type WhiteboardBackground = PageBackground
 export type LassoAiAction = 'verify' | 'explain' | 'latex'
 
@@ -65,6 +67,8 @@ export interface WhiteboardCanvasProps {
   background: WhiteboardBackground
   paperColor: PaperColor
   penOnly: boolean
+  eraserMode?: EraserMode
+  stylusButtonAction?: StylusButtonAction
   showRuler?: boolean
   showProtractor?: boolean
   wheelZoom?: boolean
@@ -718,6 +722,359 @@ function strokeHitTest(
   return false
 }
 
+function isStylusSecondaryOrEraserButton(
+  event: React.PointerEvent<HTMLCanvasElement>,
+): boolean {
+  if (event.pointerType !== 'pen') return false
+  return (
+    (event.buttons & 2) !== 0 ||
+    (event.buttons & 32) !== 0 ||
+    event.button === 2 ||
+    event.button === 5
+  )
+}
+
+function clipSegmentOutsideCircle(
+  p1: StrokePoint,
+  p2: StrokePoint,
+  cx: number,
+  cy: number,
+  r: number,
+): Array<[StrokePoint, StrokePoint]> {
+  const dx = p2.x - p1.x
+  const dy = p2.y - p1.y
+  const fx = p1.x - cx
+  const fy = p1.y - cy
+  const a = dx * dx + dy * dy
+
+  if (a < 1e-8) {
+    return fx * fx + fy * fy <= r * r ? [] : [[p1, p2]]
+  }
+
+  const b = 2 * (fx * dx + fy * dy)
+  const c = fx * fx + fy * fy - r * r
+  const disc = b * b - 4 * a * c
+  if (disc <= 0) {
+    return [[p1, p2]]
+  }
+
+  const sqrtDisc = Math.sqrt(disc)
+  const t1 = (-b - sqrtDisc) / (2 * a)
+  const t2 = (-b + sqrtDisc) / (2 * a)
+
+  if (t2 <= 0 || t1 >= 1) {
+    return [[p1, p2]]
+  }
+
+  const lerpPt = (t: number): StrokePoint => ({
+    x: p1.x + t * dx,
+    y: p1.y + t * dy,
+    pressure: p1.pressure + t * (p2.pressure - p1.pressure),
+  })
+
+  const out: Array<[StrokePoint, StrokePoint]> = []
+  if (t1 > 1e-4) {
+    out.push([p1, lerpPt(Math.min(1, t1))])
+  }
+  if (t2 < 1 - 1e-4) {
+    out.push([lerpPt(Math.max(0, t2)), p2])
+  }
+  return out
+}
+
+function polylineLength(pts: StrokePoint[]): number {
+  let len = 0
+  for (let i = 1; i < pts.length; i += 1) {
+    len += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+  }
+  return len
+}
+
+function erasePolylinePartial(
+  stroke: VectorStroke,
+  cx: number,
+  cy: number,
+  radius: number,
+): VectorStroke[] | null {
+  const pts = stroke.points
+  if (pts.length === 0) return null
+
+  const cutR = radius + stroke.size * 0.35
+  if (pts.length === 1) {
+    if (Math.hypot(pts[0].x - cx, pts[0].y - cy) <= cutR) {
+      return []
+    }
+    return null
+  }
+
+  const chains: StrokePoint[][] = []
+  let current: StrokePoint[] | null = null
+  let modified = false
+
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const a = pts[i]
+    const b = pts[i + 1]
+    const pieces = clipSegmentOutsideCircle(a, b, cx, cy, cutR)
+    if (pieces.length !== 1 || pieces[0][0] !== a || pieces[0][1] !== b) {
+      modified = true
+    }
+
+    if (pieces.length === 0) {
+      if (current && current.length >= 2) {
+        chains.push(current)
+      }
+      current = null
+      continue
+    }
+
+    for (const [pa, pb] of pieces) {
+      if (
+        current &&
+        Math.hypot(
+          current[current.length - 1].x - pa.x,
+          current[current.length - 1].y - pa.y,
+        ) < 1e-3
+      ) {
+        current.push(pb)
+      } else {
+        if (current && current.length >= 2) {
+          chains.push(current)
+        }
+        current = [pa, pb]
+      }
+    }
+  }
+
+  if (current && current.length >= 2) {
+    chains.push(current)
+  }
+
+  if (!modified) return null
+
+  return chains
+    .filter((chain) => polylineLength(chain) >= 1.5)
+    .map((chain) => ({
+      ...stroke,
+      id: makeStrokeId(),
+      points: chain,
+    }))
+}
+
+function cutShapeSegment(
+  base: VectorStroke,
+  a: StrokePoint,
+  b: StrokePoint,
+  isArrow: boolean,
+  cx: number,
+  cy: number,
+  cutR: number,
+): VectorStroke[] | null {
+  const pieces = clipSegmentOutsideCircle(a, b, cx, cy, cutR)
+  if (pieces.length === 1 && pieces[0][0] === a && pieces[0][1] === b) {
+    return null
+  }
+  const out: VectorStroke[] = []
+  for (const [q1, q2] of pieces) {
+    if (Math.hypot(q2.x - q1.x, q2.y - q1.y) < 2) continue
+    const keepArrow = isArrow && q2 === b
+    out.push({
+      ...base,
+      id: makeStrokeId(),
+      kind: 'shape',
+      shapeType: keepArrow ? 'arrow' : 'line',
+      points: [q1, q2],
+    })
+  }
+  return out
+}
+
+function eraseShapePartial(
+  stroke: VectorStroke,
+  cx: number,
+  cy: number,
+  radius: number,
+): VectorStroke[] | null {
+  const pts = stroke.points
+  if (pts.length < 2) return null
+
+  const p1 = pts[0]
+  const p2 = pts[pts.length - 1]
+  const shapeType: ShapeKind = stroke.shapeType ?? 'line'
+  const cutR = radius + Math.max(1.5, stroke.size * 0.65) * 0.5
+
+  if (shapeType === 'line' || shapeType === 'arrow') {
+    return cutShapeSegment(
+      stroke,
+      p1,
+      p2,
+      shapeType === 'arrow',
+      cx,
+      cy,
+      cutR,
+    )
+  }
+
+  const pt = (x: number, y: number): StrokePoint => ({ x, y, pressure: 0.5 })
+
+  if (shapeType === 'rect') {
+    const minX = Math.min(p1.x, p2.x)
+    const maxX = Math.max(p1.x, p2.x)
+    const minY = Math.min(p1.y, p2.y)
+    const maxY = Math.max(p1.y, p2.y)
+    const edges: Array<[StrokePoint, StrokePoint]> = [
+      [pt(minX, minY), pt(maxX, minY)],
+      [pt(maxX, minY), pt(maxX, maxY)],
+      [pt(maxX, maxY), pt(minX, maxY)],
+      [pt(minX, maxY), pt(minX, minY)],
+    ]
+    let anyModified = false
+    const result: VectorStroke[] = []
+    for (const [ea, eb] of edges) {
+      const cut = cutShapeSegment(stroke, ea, eb, false, cx, cy, cutR)
+      if (cut === null) {
+        result.push({
+          ...stroke,
+          id: makeStrokeId(),
+          kind: 'shape',
+          shapeType: 'line',
+          points: [ea, eb],
+        })
+      } else {
+        anyModified = true
+        result.push(...cut)
+      }
+    }
+    return anyModified ? result : null
+  }
+
+  if (shapeType === 'circle') {
+    const acx = p1.x
+    const acy = p1.y
+    const r = Math.max(1, Math.hypot(p2.x - acx, p2.y - acy))
+    const distToCenter = Math.hypot(cx - acx, cy - acy)
+    if (Math.abs(distToCenter - r) > cutR) return null
+
+    const segments = 72
+    let anyModified = false
+    const result: VectorStroke[] = []
+    for (let i = 0; i < segments; i += 1) {
+      const a0 = (i / segments) * Math.PI * 2
+      const a1 = ((i + 1) / segments) * Math.PI * 2
+      const ea = pt(acx + r * Math.cos(a0), acy + r * Math.sin(a0))
+      const eb = pt(acx + r * Math.cos(a1), acy + r * Math.sin(a1))
+      const cut = cutShapeSegment(stroke, ea, eb, false, cx, cy, cutR)
+      if (cut === null) {
+        result.push({
+          ...stroke,
+          id: makeStrokeId(),
+          kind: 'shape',
+          shapeType: 'line',
+          points: [ea, eb],
+        })
+      } else {
+        anyModified = true
+        result.push(...cut)
+      }
+    }
+    return anyModified ? result : null
+  }
+
+  if (shapeType === 'axes') {
+    const minX = Math.min(p1.x, p2.x)
+    const maxX = Math.max(p1.x, p2.x)
+    const minY = Math.min(p1.y, p2.y)
+    const maxY = Math.max(p1.y, p2.y)
+    const acx = (minX + maxX) / 2
+    const acy = (minY + maxY) / 2
+    const w = Math.max(40, maxX - minX)
+    const h = Math.max(40, maxY - minY)
+    const left = acx - w / 2
+    const right = acx + w / 2
+    const top = acy - h / 2
+    const bottom = acy + h / 2
+    const headLen = Math.min(14, Math.max(8, Math.min(w, h) * 0.1))
+    const step = 28
+    const tickHalf = 4
+
+    const primitives: Array<{ a: StrokePoint; b: StrokePoint; arrow: boolean }> =
+      [
+        { a: pt(left, acy), b: pt(right, acy), arrow: true },
+        { a: pt(acx, bottom), b: pt(acx, top), arrow: true },
+      ]
+
+    for (let x = acx + step; x < right - headLen; x += step) {
+      primitives.push({
+        a: pt(x, acy - tickHalf),
+        b: pt(x, acy + tickHalf),
+        arrow: false,
+      })
+    }
+    for (let x = acx - step; x > left + 6; x -= step) {
+      primitives.push({
+        a: pt(x, acy - tickHalf),
+        b: pt(x, acy + tickHalf),
+        arrow: false,
+      })
+    }
+    for (let y = acy - step; y > top + headLen; y -= step) {
+      primitives.push({
+        a: pt(acx - tickHalf, y),
+        b: pt(acx + tickHalf, y),
+        arrow: false,
+      })
+    }
+    for (let y = acy + step; y < bottom - 6; y += step) {
+      primitives.push({
+        a: pt(acx - tickHalf, y),
+        b: pt(acx + tickHalf, y),
+        arrow: false,
+      })
+    }
+
+    let anyModified = false
+    const result: VectorStroke[] = []
+    for (const prim of primitives) {
+      const cut = cutShapeSegment(
+        stroke,
+        prim.a,
+        prim.b,
+        prim.arrow,
+        cx,
+        cy,
+        cutR,
+      )
+      if (cut === null) {
+        result.push({
+          ...stroke,
+          id: makeStrokeId(),
+          kind: 'shape',
+          shapeType: prim.arrow ? 'arrow' : 'line',
+          points: [prim.a, prim.b],
+        })
+      } else {
+        anyModified = true
+        result.push(...cut)
+      }
+    }
+    return anyModified ? result : null
+  }
+
+  return null
+}
+
+function eraseStrokePartial(
+  stroke: VectorStroke,
+  cx: number,
+  cy: number,
+  radius: number,
+): VectorStroke[] | null {
+  if (!strokeHitTest(stroke, cx, cy, radius)) return null
+  if (stroke.kind === 'shape') {
+    return eraseShapePartial(stroke, cx, cy, radius)
+  }
+  return erasePolylinePartial(stroke, cx, cy, radius)
+}
+
 function pointInPolygon(
   x: number,
   y: number,
@@ -891,6 +1248,8 @@ export const WhiteboardCanvas = forwardRef<
     background,
     paperColor,
     penOnly,
+    eraserMode = 'stroke',
+    stylusButtonAction = 'eraser',
     showRuler = false,
     showProtractor = false,
     wheelZoom = false,
@@ -985,6 +1344,16 @@ export const WhiteboardCanvas = forwardRef<
   const isErasingRef = useRef(false)
   const eraseSnapshotRef = useRef<VectorStroke[] | null>(null)
   const erasedAnythingRef = useRef(false)
+  const eraserCursorWorldRef = useRef<{ x: number; y: number } | null>(null)
+  const lastEraseWorldRef = useRef<{ x: number; y: number } | null>(null)
+  const stylusOverrideToolRef = useRef<WhiteboardTool | null>(null)
+  const [stylusActiveTool, setStylusActiveTool] = useState<WhiteboardTool | null>(
+    null,
+  )
+  const eraserModeRef = useRef<EraserMode>(eraserMode)
+  const stylusButtonActionRef = useRef<StylusButtonAction>(stylusButtonAction)
+  eraserModeRef.current = eraserMode
+  stylusButtonActionRef.current = stylusButtonAction
 
   const dimensionsRef = useRef<{ width: number; height: number }>({
     width: 0,
@@ -1209,8 +1578,32 @@ export const WhiteboardCanvas = forwardRef<
       drawProtractorOverlay(ctx, protractorRef.current, cam.scale)
     }
 
+    // 8. Eraser cursor ring (helps precision when using partial eraser or stylus button)
+    if (eraserCursorWorldRef.current) {
+      const eraserRadius = Math.max(14, size * 2.2) / cam.scale
+      const { x: ex, y: ey } = eraserCursorWorldRef.current
+      ctx.save()
+      ctx.beginPath()
+      ctx.arc(ex, ey, eraserRadius, 0, Math.PI * 2)
+      ctx.strokeStyle =
+        eraserModeRef.current === 'partial'
+          ? 'rgba(244, 63, 94, 0.9)'
+          : 'rgba(248, 113, 113, 0.75)'
+      ctx.fillStyle =
+        eraserModeRef.current === 'partial'
+          ? 'rgba(244, 63, 94, 0.10)'
+          : 'rgba(248, 113, 113, 0.08)'
+      ctx.lineWidth = 1.5 / cam.scale
+      if (eraserModeRef.current === 'partial') {
+        ctx.setLineDash([4 / cam.scale, 3 / cam.scale])
+      }
+      ctx.fill()
+      ctx.stroke()
+      ctx.restore()
+    }
+
     ctx.restore()
-  }, [])
+  }, [size])
 
   const preloadImages = useCallback(
     (items: CanvasImage[]) => {
@@ -1824,6 +2217,10 @@ export const WhiteboardCanvas = forwardRef<
       eraseSnapshotRef.current = null
       erasedAnythingRef.current = false
     }
+    stylusOverrideToolRef.current = null
+    setStylusActiveTool(null)
+    lastEraseWorldRef.current = null
+    eraserCursorWorldRef.current = null
   }
 
   const startPinchIfTwoPointers = () => {
@@ -1851,6 +2248,26 @@ export const WhiteboardCanvas = forwardRef<
 
   const eraseAtWorld = (wx: number, wy: number) => {
     const eraserRadius = Math.max(14, size * 2.2) / cameraRef.current.scale
+
+    if (eraserModeRef.current === 'partial') {
+      let anyChanged = false
+      const nextStrokes: VectorStroke[] = []
+      for (const stroke of strokesRef.current) {
+        const cut = eraseStrokePartial(stroke, wx, wy, eraserRadius)
+        if (cut === null) {
+          nextStrokes.push(stroke)
+        } else {
+          anyChanged = true
+          nextStrokes.push(...cut)
+        }
+      }
+      if (anyChanged) {
+        strokesRef.current = nextStrokes
+        erasedAnythingRef.current = true
+      }
+      return
+    }
+
     const beforeCount = strokesRef.current.length
     const remaining = strokesRef.current.filter(
       (stroke) => !strokeHitTest(stroke, wx, wy, eraserRadius),
@@ -1858,8 +2275,25 @@ export const WhiteboardCanvas = forwardRef<
     if (remaining.length !== beforeCount) {
       strokesRef.current = remaining
       erasedAnythingRef.current = true
-      redraw()
     }
+  }
+
+  const eraseAlongWorld = (
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number,
+  ) => {
+    const eraserRadius = Math.max(14, size * 2.2) / cameraRef.current.scale
+    const dist = Math.hypot(toX - fromX, toY - fromY)
+    const step = Math.max(2, eraserRadius * 0.45)
+    const steps = Math.max(1, Math.ceil(dist / step))
+
+    for (let i = 1; i <= steps; i += 1) {
+      const t = i / steps
+      eraseAtWorld(fromX + (toX - fromX) * t, fromY + (toY - fromY) * t)
+    }
+    redraw()
   }
 
   const applyStrokeResize = (wx: number, wy: number) => {
@@ -2016,6 +2450,13 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
+    const overrideTool = isStylusSecondaryOrEraserButton(event)
+      ? stylusButtonActionRef.current
+      : null
+    stylusOverrideToolRef.current = overrideTool
+    setStylusActiveTool(overrideTool)
+    const activeTool: WhiteboardTool = overrideTool ?? tool
+
     drawPointerIdRef.current = event.pointerId
     const pressure =
       event.pointerType === 'pen' && event.pressure > 0 ? event.pressure : 0.5
@@ -2041,7 +2482,7 @@ export const WhiteboardCanvas = forwardRef<
 
     // 2. Check Ruler overlay interaction (unless snapping pen/highlighter onto ruler edge!)
     if (showRulerRef.current) {
-      if (tool === 'pen' || tool === 'highlighter') {
+      if (activeTool === 'pen' || activeTool === 'highlighter') {
         const edgeSnap = detectRulerEdgeSnap(
           worldPt.x,
           worldPt.y,
@@ -2130,7 +2571,7 @@ export const WhiteboardCanvas = forwardRef<
           return
         }
         if (
-          tool === 'lasso' &&
+          activeTool === 'lasso' &&
           worldPt.x >= bounds.minX &&
           worldPt.x <= bounds.maxX &&
           worldPt.y >= bounds.minY &&
@@ -2147,14 +2588,17 @@ export const WhiteboardCanvas = forwardRef<
         }
       }
       // Clicked outside selected image -> deselect it (unless annotating over it with pen/highlighter)
-      if (tool === 'lasso' || tool === 'shape') {
+      if (activeTool === 'lasso' || activeTool === 'shape') {
         selectedImageIdRef.current = null
         setSelectedImageUi(null)
       }
     }
 
     // 4. Selected Strokes handles / drag-to-move
-    if (selectedIdsRef.current.size > 0 && (tool === 'lasso' || tool === 'shape')) {
+    if (
+      selectedIdsRef.current.size > 0 &&
+      (activeTool === 'lasso' || activeTool === 'shape')
+    ) {
       const selectedStrokes = strokesRef.current.filter(
         (s) => s.id && selectedIdsRef.current.has(s.id),
       )
@@ -2197,15 +2641,18 @@ export const WhiteboardCanvas = forwardRef<
       }
     }
 
-    if (tool === 'eraser') {
+    if (activeTool === 'eraser') {
       isErasingRef.current = true
       eraseSnapshotRef.current = [...strokesRef.current]
       erasedAnythingRef.current = false
+      lastEraseWorldRef.current = { x: worldPt.x, y: worldPt.y }
+      eraserCursorWorldRef.current = { x: worldPt.x, y: worldPt.y }
       eraseAtWorld(worldPt.x, worldPt.y)
+      redraw()
       return
     }
 
-    if (tool === 'lasso') {
+    if (activeTool === 'lasso') {
       selectedIdsRef.current.clear()
       selectedImageIdRef.current = null
       setSelectionUi(null)
@@ -2215,7 +2662,7 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
-    if (tool === 'shape') {
+    if (activeTool === 'shape') {
       selectedIdsRef.current.clear()
       selectedImageIdRef.current = null
       setSelectionUi(null)
@@ -2232,7 +2679,7 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
-    if (tool === 'highlighter') {
+    if (activeTool === 'highlighter') {
       activeStrokeRef.current = {
         id: makeStrokeId(),
         kind: 'highlighter',
@@ -2257,7 +2704,32 @@ export const WhiteboardCanvas = forwardRef<
   }
 
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!activePointersRef.current.has(event.pointerId)) return
+    if (!activePointersRef.current.has(event.pointerId)) {
+      // Hover feedback for eraser cursor (including stylus side button / tail eraser)
+      const hoverOverride = isStylusSecondaryOrEraserButton(event)
+        ? stylusButtonActionRef.current
+        : null
+      const hoverTool = hoverOverride ?? tool
+      if (
+        hoverTool === 'eraser' &&
+        (!penOnly || event.pointerType === 'pen')
+      ) {
+        const sp = getScreenPoint(event)
+        const wp = screenToWorld(sp.x, sp.y, 0.5)
+        eraserCursorWorldRef.current = { x: wp.x, y: wp.y }
+        if (hoverOverride !== stylusActiveTool) {
+          setStylusActiveTool(hoverOverride)
+        }
+        redraw()
+      } else if (eraserCursorWorldRef.current || stylusActiveTool !== null) {
+        eraserCursorWorldRef.current = null
+        if (stylusActiveTool !== null) {
+          setStylusActiveTool(null)
+        }
+        redraw()
+      }
+      return
+    }
 
     event.preventDefault()
     const screenPos = getScreenPoint(event)
@@ -2392,7 +2864,10 @@ export const WhiteboardCanvas = forwardRef<
     }
 
     if (isErasingRef.current) {
-      eraseAtWorld(worldPt.x, worldPt.y)
+      const prev = lastEraseWorldRef.current ?? worldPt
+      eraserCursorWorldRef.current = { x: worldPt.x, y: worldPt.y }
+      lastEraseWorldRef.current = { x: worldPt.x, y: worldPt.y }
+      eraseAlongWorld(prev.x, prev.y, worldPt.x, worldPt.y)
       return
     }
 
@@ -2420,7 +2895,9 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
-    if (tool === 'lasso' && lassoPathRef.current.length > 0) {
+    const activeTool: WhiteboardTool = stylusOverrideToolRef.current ?? tool
+
+    if (activeTool === 'lasso' && lassoPathRef.current.length > 0) {
       lassoPathRef.current.push({ x: worldPt.x, y: worldPt.y })
       redraw()
       return
@@ -2479,6 +2956,12 @@ export const WhiteboardCanvas = forwardRef<
     if (drawPointerIdRef.current !== event.pointerId) return
     drawPointerIdRef.current = null
 
+    const activeTool: WhiteboardTool = stylusOverrideToolRef.current ?? tool
+    stylusOverrideToolRef.current = null
+    setStylusActiveTool(null)
+    lastEraseWorldRef.current = null
+    eraserCursorWorldRef.current = null
+
     if (protractorInteractionRef.current) {
       protractorInteractionRef.current = null
       return
@@ -2520,6 +3003,7 @@ export const WhiteboardCanvas = forwardRef<
       }
       eraseSnapshotRef.current = null
       erasedAnythingRef.current = false
+      redraw()
       return
     }
 
@@ -2537,7 +3021,7 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
-    if (tool === 'lasso' && lassoPathRef.current.length > 0) {
+    if (activeTool === 'lasso' && lassoPathRef.current.length > 0) {
       const polygon = lassoPathRef.current
       lassoPathRef.current = []
 
@@ -2634,11 +3118,13 @@ export const WhiteboardCanvas = forwardRef<
     }
   }
 
+  const effectiveDisplayTool: WhiteboardTool = stylusActiveTool ?? tool
+
   const cursorClass = spacePressed
     ? 'cursor-grab active:cursor-grabbing'
-    : tool === 'eraser'
+    : effectiveDisplayTool === 'eraser'
       ? 'cursor-cell'
-      : tool === 'lasso'
+      : effectiveDisplayTool === 'lasso'
         ? 'cursor-default'
         : 'cursor-crosshair'
 
@@ -2676,6 +3162,14 @@ export const WhiteboardCanvas = forwardRef<
         onPointerMove={handlePointerMove}
         onPointerUp={finishPointerInteraction}
         onPointerCancel={finishPointerInteraction}
+        onPointerLeave={() => {
+          if (eraserCursorWorldRef.current || stylusActiveTool !== null) {
+            eraserCursorWorldRef.current = null
+            setStylusActiveTool(null)
+            redraw()
+          }
+        }}
+        onContextMenu={(e) => e.preventDefault()}
         className={`block h-full w-full touch-none select-none ${cursorClass}`}
       />
 

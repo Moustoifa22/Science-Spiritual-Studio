@@ -254,6 +254,120 @@ export async function deletePage(pageId: string): Promise<AtelierPage[]> {
   return listPages(notebookId)
 }
 
+export async function duplicatePage(
+  pageId: string,
+): Promise<{ pages: AtelierPage[]; duplicatedPageId: string } | null> {
+  const target = await atelierDb.pages.get(pageId)
+  if (!target) return null
+
+  const notebookId = target.notebookId
+  const now = Date.now()
+  const newId = createId('pg')
+
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    const current = (
+      await atelierDb.pages.where('notebookId').equals(notebookId).toArray()
+    ).sort((a, b) => a.order - b.order)
+
+    const insertIdx = Math.max(
+      0,
+      current.findIndex((pg) => pg.id === pageId) + 1,
+    )
+
+    const clonedStrokes: VectorStroke[] = (target.strokes ?? []).map((st) => ({
+      ...st,
+      id: st.id ? createId('st') : undefined,
+      points: st.points.map((pt) => ({ ...pt })),
+    }))
+    const clonedImages: CanvasImage[] = (target.images ?? []).map((im) => ({
+      ...im,
+      id: createId('img'),
+    }))
+
+    const duplicated: AtelierPage = {
+      id: newId,
+      notebookId,
+      order: insertIdx,
+      title: /^Page \d+$/.test(target.title)
+        ? `Page ${insertIdx + 1}`
+        : `${target.title} (copie)`,
+      background: target.background,
+      paperColor: target.paperColor,
+      strokes: clonedStrokes,
+      images: clonedImages,
+      backgroundImage: target.backgroundImage ?? null,
+      updatedAt: now,
+    }
+
+    const merged = [
+      ...current.slice(0, insertIdx),
+      duplicated,
+      ...current.slice(insertIdx),
+    ]
+
+    for (let i = 0; i < merged.length; i += 1) {
+      const pg = merged[i]
+      if (pg.id === newId) {
+        await atelierDb.pages.add({ ...pg, order: i })
+      } else {
+        const nextTitle = /^Page \d+$/.test(pg.title) ? `Page ${i + 1}` : pg.title
+        if (pg.order !== i || pg.title !== nextTitle) {
+          await atelierDb.pages.update(pg.id, {
+            order: i,
+            title: nextTitle,
+          })
+        }
+      }
+    }
+
+    await atelierDb.notebooks.update(notebookId, { updatedAt: now })
+  })
+
+  const pages = await listPages(notebookId)
+  return { pages, duplicatedPageId: newId }
+}
+
+export async function reorderPages(
+  notebookId: string,
+  orderedPageIds: string[],
+): Promise<AtelierPage[]> {
+  const now = Date.now()
+  await atelierDb.transaction('rw', atelierDb.notebooks, atelierDb.pages, async () => {
+    const current = await atelierDb.pages
+      .where('notebookId')
+      .equals(notebookId)
+      .toArray()
+    const byId = new Map(current.map((pg) => [pg.id, pg]))
+    const ordered: AtelierPage[] = []
+
+    for (const id of orderedPageIds) {
+      const found = byId.get(id)
+      if (found) {
+        ordered.push(found)
+        byId.delete(id)
+      }
+    }
+    for (const leftover of byId.values()) {
+      ordered.push(leftover)
+    }
+
+    for (let i = 0; i < ordered.length; i += 1) {
+      const pg = ordered[i]
+      const nextTitle = /^Page \d+$/.test(pg.title) ? `Page ${i + 1}` : pg.title
+      if (pg.order !== i || pg.title !== nextTitle) {
+        await atelierDb.pages.update(pg.id, {
+          order: i,
+          title: nextTitle,
+        })
+      }
+    }
+
+    await atelierDb.notebooks.update(notebookId, { updatedAt: now })
+  })
+
+  return listPages(notebookId)
+}
+
 function buildPdfAtelierPage(
   notebookId: string,
   order: number,
