@@ -17,12 +17,14 @@ export interface PythonExecutionResult {
   images: string[]
   stdout: string
   stderr: string
+  htmlOutput?: string
   exerciseData?: PythonExerciseData
   error?: string
 }
 
 interface PyodideInstance {
   loadPackage: (packages: string | string[]) => Promise<void>
+  loadPackagesFromImports?: (code: string) => Promise<void>
   runPythonAsync: (code: string) => Promise<unknown>
   globals: {
     set: (name: string, value: unknown) => void
@@ -207,11 +209,17 @@ if isinstance(_raw_ex, dict):
         "hints": [str(h) for h in _hints] if isinstance(_hints, list) else None,
     }
 
+_html_output = None
+_raw_html = _ns.get('HTML_OUTPUT')
+if isinstance(_raw_html, str) and _raw_html.strip():
+    _html_output = _raw_html.strip()
+
 json.dumps({
     "ok": _error_msg is None,
     "images": _images,
     "stdout": _stdout_buf.getvalue(),
     "stderr": _stderr_buf.getvalue(),
+    "htmlOutput": _html_output,
     "exerciseData": _exercise_data,
     "error": _error_msg,
 })
@@ -250,6 +258,15 @@ export async function runPythonScript(
   }
 
   try {
+    // Auto-détecte et charge les paquets Pyodide importés (scipy, pandas, PIL, networkx, etc.)
+    if (typeof pyodide.loadPackagesFromImports === 'function') {
+      try {
+        await pyodide.loadPackagesFromImports(cleaned)
+      } catch {
+        // Laisse Python remonter l'erreur d'import exacte si le paquet n'existe pas dans Pyodide
+      }
+    }
+
     pyodide.globals.set('_tafakkur_user_code', cleaned)
     const rawJson = await pyodide.runPythonAsync(PYTHON_RUNNER_WRAPPER)
     pyodide.globals.delete('_tafakkur_user_code')
@@ -259,6 +276,7 @@ export async function runPythonScript(
       images?: string[]
       stdout?: string
       stderr?: string
+      htmlOutput?: string | null
       exerciseData?: PythonExerciseData | null
       error?: string | null
     }
@@ -268,6 +286,7 @@ export async function runPythonScript(
       images: Array.isArray(parsed.images) ? parsed.images : [],
       stdout: typeof parsed.stdout === 'string' ? parsed.stdout : '',
       stderr: typeof parsed.stderr === 'string' ? parsed.stderr : '',
+      htmlOutput: parsed.htmlOutput ?? undefined,
       exerciseData: parsed.exerciseData ?? undefined,
       error: parsed.error ?? undefined,
     }

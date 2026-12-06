@@ -983,10 +983,60 @@ export function AtelierView({
     window.setTimeout(() => setCopyToast(false), 1800)
   }, [])
 
-  const handlePasteClipboard = () => {
-    if (clipboardStrokes.length === 0) return
-    setTool('lasso')
-    whiteboardRef.current?.pasteStrokes(clipboardStrokes)
+  const handlePasteClipboard = async () => {
+    setAnalysisError(null)
+    // 1. Si le presse-papiers interne de l'Atelier contient des traits copiés au Lasso
+    if (clipboardStrokes.length > 0) {
+      setTool('lasso')
+      whiteboardRef.current?.pasteStrokes(clipboardStrokes)
+      return
+    }
+
+    // 2. Sinon, lit le presse-papiers système (image ou texte/LaTeX)
+    try {
+      if (navigator.clipboard?.read) {
+        const items = await navigator.clipboard.read()
+        for (const item of items) {
+          const imageType = item.types.find((t) => t.startsWith('image/'))
+          if (imageType) {
+            const blob = await item.getType(imageType)
+            await insertImageBlobOnCanvas(blob)
+            return
+          }
+        }
+        for (const item of items) {
+          if (item.types.includes('text/plain')) {
+            const blob = await item.getType('text/plain')
+            const text = (await blob.text()).trim()
+            if (text) {
+              const isDark = PAPER_THEMES[paperColor].isDark
+              const rendered = await renderLatexBlockToPng(text, isDark)
+              whiteboardRef.current?.insertImage(rendered)
+              setTool('lasso')
+              return
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback vers readText() ci-dessous si read() est restreint
+    }
+
+    try {
+      const text = (await navigator.clipboard?.readText?.())?.trim()
+      if (text) {
+        const isDark = PAPER_THEMES[paperColor].isDark
+        const rendered = await renderLatexBlockToPng(text, isDark)
+        whiteboardRef.current?.insertImage(rendered)
+        setTool('lasso')
+        return
+      }
+      setAnalysisError('Presse-papiers vide : copie une image, un graphique ou un texte avant de coller.')
+    } catch {
+      setAnalysisError(
+        'Accès au presse-papiers bloqué par le navigateur. Autorise le collage ou utilise "Importer photo" / "Tampons / LaTeX".',
+      )
+    }
   }
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -2400,18 +2450,24 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
           )}
         </div>
 
-        {/* Bouton Coller (visible quand le presse-papiers interne contient une sélection) */}
-        {clipboardStrokes.length > 0 && (
-          <button
-            type="button"
-            onClick={handlePasteClipboard}
-            title="Coller la sélection copiée sur cette page"
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-2.5 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/25"
-          >
-            <ClipboardPaste className="h-3.5 w-3.5" />
-            <span>Coller</span>
-          </button>
-        )}
+        {/* Bouton Coller universel (toujours visible sur tablette : traits copiés, image ou texte/LaTeX du presse-papiers) */}
+        <button
+          type="button"
+          onClick={() => void handlePasteClipboard()}
+          title={
+            clipboardStrokes.length > 0
+              ? 'Coller la sélection Lasso copiée sur cette page'
+              : 'Coller une image ou un texte/LaTeX depuis le presse-papiers sur la feuille'
+          }
+          className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+            clipboardStrokes.length > 0
+              ? 'border-emerald-400/45 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+              : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-emerald-400/35 hover:text-emerald-200'
+          }`}
+        >
+          <ClipboardPaste className="h-3.5 w-3.5 text-emerald-400" />
+          {!compact && <span>Coller</span>}
+        </button>
 
         {/* Popover Feuille : Motif (Points/Grille/Ligné/Vierge) + Couleur de feuille */}
         <div ref={paperMenuRef} className="relative">

@@ -6,7 +6,9 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  ClipboardPaste,
   Code2,
+  Copy,
   Dices,
   Eye,
   EyeOff,
@@ -93,10 +95,14 @@ export function PythonLabDrawer({
   onInsertImage,
   onClose,
 }: PythonLabDrawerProps) {
-  const [activeTab, setActiveTab] = useState<'studio' | 'templates'>('studio')
+  const [activeTab, setActiveTab] = useState<'studio' | 'simulator' | 'templates'>(
+    'studio',
+  )
   const [pyStatus, setPyStatus] = useState<PyodideRuntimeStatus>(() =>
     getPyodideStatus(),
   )
+  const [copiedImgIdx, setCopiedImgIdx] = useState<number | null>(null)
+  const [simPasteToast, setSimPasteToast] = useState(false)
 
   // AI generation & refinement state
   const [aiPrompt, setAiPrompt] = useState('')
@@ -305,6 +311,35 @@ export function PythonLabDrawer({
     }
   }
 
+  const handleCopyFigureToClipboard = async (dataUrl: string, idx: number) => {
+    try {
+      const response = await fetch(dataUrl)
+      const blob = await response.blob()
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+        setCopiedImgIdx(idx)
+        window.setTimeout(() => setCopiedImgIdx(null), 1800)
+      }
+    } catch {
+      setAiError('Copie image non supportée sur ce navigateur (utilise "Coller sur la feuille").')
+    }
+  }
+
+  const handlePasteCodeFromClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text.trim()) {
+        // Strip markdown ```python fences automatically if copied from ChatGPT/Gemini/Claude
+        const match = text.match(/```(?:python|py)?\s*([\s\S]*?)```/i)
+        setCode((match?.[1] ?? text).trim())
+        setSimPasteToast(true)
+        window.setTimeout(() => setSimPasteToast(false), 1800)
+      }
+    } catch {
+      setAiError('Autorise le presse-papiers ou colle directement dans la zone de code.')
+    }
+  }
+
   const handlePinStatementAsPng = async (closeAfter = false) => {
     const node = statementCaptureRef.current
     if (!node || !result?.exerciseData || isPinningStatement) return
@@ -376,39 +411,123 @@ export function PythonLabDrawer({
       </div>
 
       {/* Onglets */}
-      <div className="grid grid-cols-2 gap-1 border-b border-white/10 bg-[#0B0F17]/75 p-1.5">
+      <div className="grid grid-cols-3 gap-1 border-b border-white/10 bg-[#0B0F17]/75 p-1.5">
         <button
           type="button"
           onClick={() => setActiveTab('studio')}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors ${
+          className={`inline-flex items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-[11px] font-medium transition-colors ${
             activeTab === 'studio'
               ? 'border border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
               : 'border border-transparent text-slate-400 hover:text-slate-200'
           }`}
         >
           <Sparkles className="h-3.5 w-3.5" />
-          <span>Atelier Code &amp; IA</span>
+          <span>IA &amp; Code</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('simulator')}
+          className={`inline-flex items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-[11px] font-medium transition-colors ${
+            activeTab === 'simulator'
+              ? 'border border-sky-400/35 bg-sky-500/15 text-sky-200'
+              : 'border border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Terminal className="h-3.5 w-3.5" />
+          <span>Simulateur</span>
         </button>
         <button
           type="button"
           onClick={() => setActiveTab('templates')}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors ${
+          className={`inline-flex items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-[11px] font-medium transition-colors ${
             activeTab === 'templates'
               ? 'border border-amber-400/35 bg-amber-400/15 text-amber-200'
               : 'border border-transparent text-slate-400 hover:text-slate-200'
           }`}
         >
           <BookMarked className="h-3.5 w-3.5" />
-          <span>Mes Générateurs ({templates.length})</span>
+          <span>Modèles ({templates.length})</span>
         </button>
       </div>
 
       {/* Contenu scrollable */}
       <div className="flex-1 space-y-3.5 overflow-y-auto p-3.5">
-        {activeTab === 'studio' ? (
+        {activeTab === 'studio' || activeTab === 'simulator' ? (
           <>
-            {/* Barre de génération / ajustement IA */}
-            <div className="space-y-2.5 rounded-xl border border-white/10 bg-[#131A26] p-3">
+            {/* Mode Simulateur libre : coller n'importe quel script Python (ChatGPT, Gemini, Claude...) */}
+            {activeTab === 'simulator' && (
+              <div className="space-y-2.5 rounded-xl border border-sky-400/30 bg-[#131A26] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[11px] font-semibold text-sky-200">
+                      Simulateur Python libre (0 token)
+                    </p>
+                    <p className="text-[10px] text-slate-400">
+                      Colle n&apos;importe quel code (numpy, scipy, matplotlib 2D/3D, sympy, pandas…)
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteCodeFromClipboard()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                    >
+                      <ClipboardPaste className="h-3.5 w-3.5" />
+                      {simPasteToast ? 'Collé ✓' : 'Coller le code'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCode('')
+                        setResult(null)
+                      }}
+                      className="rounded-lg border border-white/10 bg-[#0B0F17] px-2 py-1 text-[11px] text-slate-400 hover:text-rose-300"
+                    >
+                      Vider
+                    </button>
+                  </div>
+                </div>
+
+                <textarea
+                  rows={12}
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  spellCheck={false}
+                  placeholder={`# Colle ici un script Python généré par une IA ou écrit par toi :\nimport numpy as np\nimport matplotlib.pyplot as plt\n...`}
+                  className="w-full resize-y rounded-xl border border-white/10 bg-[#0B0F17] p-2.5 font-mono text-[11px] leading-relaxed text-emerald-100 placeholder:text-slate-600 focus:border-sky-400/50 focus:outline-none"
+                />
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isRunning || !code.trim()}
+                    onClick={() => void executeCode(code)}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-45"
+                  >
+                    {isRunning ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
+                    <span>Exécuter la simulation</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!code.trim()}
+                    onClick={handleSaveTemplate}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0B0F17] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-400/40 hover:text-amber-200 disabled:opacity-45"
+                  >
+                    <Save className="h-3.5 w-3.5 text-amber-300" />
+                    <span>{savedToast ? 'Sauvé ✓' : 'Sauver'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Barre de génération / ajustement IA (onglet IA & Code uniquement) */}
+            {activeTab === 'studio' && (
+              <div className="space-y-2.5 rounded-xl border border-white/10 bg-[#131A26] p-3">
               {/* 3 Modes : Graphe/3D | Schéma technique | Exo aléatoire */}
               <div className="grid grid-cols-3 gap-1 rounded-lg border border-white/10 bg-[#0B0F17] p-0.5">
                 <button
@@ -541,6 +660,7 @@ export function PythonLabDrawer({
                 )}
               </div>
             </div>
+            )}
 
             {aiError && (
               <div className="flex items-start gap-2 rounded-xl border border-rose-400/30 bg-rose-500/10 p-2.5 text-xs text-rose-200">
@@ -549,8 +669,9 @@ export function PythonLabDrawer({
               </div>
             )}
 
-            {/* Titre du script actif + Barre d'action */}
-            <div className="space-y-2 rounded-xl border border-white/10 bg-[#131A26] p-3">
+            {/* Titre du script actif + Barre d'action (onglet IA & Code uniquement) */}
+            {activeTab === 'studio' && (
+              <div className="space-y-2 rounded-xl border border-white/10 bg-[#131A26] p-3">
               <div className="flex items-center justify-between gap-2">
                 <input
                   type="text"
@@ -643,6 +764,7 @@ export function PythonLabDrawer({
                 />
               )}
             </div>
+            )}
 
             {/* État d'initialisation Pyodide (1re fois uniquement) */}
             {(pyStatus === 'loading_runtime' || pyStatus === 'loading_packages') && (
@@ -686,6 +808,15 @@ export function PythonLabDrawer({
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
+                          onClick={() => void handleCopyFigureToClipboard(imgUrl, idx)}
+                          title="Copier l'image dans le presse-papiers"
+                          className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-[#131A26] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/40 hover:text-sky-200"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>{copiedImgIdx === idx ? 'Copié ✓' : 'Copier'}</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void handlePinFigure(imgUrl, idx, false)}
                           className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
                         >
@@ -698,6 +829,18 @@ export function PythonLabDrawer({
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* Sortie HTML / SVG interactive optionnelle (HTML_OUTPUT) */}
+            {result?.htmlOutput && (
+              <div className="overflow-hidden rounded-xl border border-white/15 bg-white">
+                <iframe
+                  title="Visualisation HTML/SVG"
+                  sandbox="allow-scripts"
+                  srcDoc={result.htmlOutput}
+                  className="h-72 w-full border-0"
+                />
               </div>
             )}
 
