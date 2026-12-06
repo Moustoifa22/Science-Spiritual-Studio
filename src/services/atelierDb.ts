@@ -20,6 +20,7 @@ export interface VectorStroke {
 }
 
 export type PageBackground = 'grid' | 'dots' | 'lined' | 'blank'
+export type PaperColor = 'dark' | 'white' | 'cream' | 'slate'
 
 export interface AtelierNotebook {
   id: string
@@ -35,6 +36,7 @@ export interface AtelierPage {
   order: number
   title: string
   background: PageBackground
+  paperColor?: PaperColor
   strokes: VectorStroke[]
   backgroundImage?: string | null
   updatedAt: number
@@ -152,6 +154,7 @@ export async function deleteNotebook(id: string): Promise<AtelierNotebook[]> {
 export async function createPage(
   notebookId: string,
   background: PageBackground = 'dots',
+  paperColor: PaperColor = 'dark',
 ): Promise<AtelierPage> {
   const existing = await listPages(notebookId)
   const nextOrder = existing.length
@@ -163,6 +166,7 @@ export async function createPage(
     order: nextOrder,
     title: `Page ${nextOrder + 1}`,
     background,
+    paperColor,
     strokes: [],
     backgroundImage: null,
     updatedAt: now,
@@ -178,7 +182,12 @@ export async function createPage(
 
 export async function updatePageContent(
   pageId: string,
-  patch: Partial<Pick<AtelierPage, 'strokes' | 'background' | 'title' | 'backgroundImage'>>,
+  patch: Partial<
+    Pick<
+      AtelierPage,
+      'strokes' | 'background' | 'paperColor' | 'title' | 'backgroundImage'
+    >
+  >,
 ): Promise<void> {
   const now = Date.now()
   const existing = await atelierDb.pages.get(pageId)

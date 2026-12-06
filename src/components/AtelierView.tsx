@@ -11,6 +11,7 @@ import {
   ChevronRight,
   ChevronUp,
   Circle,
+  ClipboardPaste,
   Copy,
   Eraser,
   FolderOpen,
@@ -54,6 +55,7 @@ import {
   type AtelierNotebook,
   type AtelierPage,
   type PageBackground,
+  type PaperColor,
   type ShapeKind,
   type VectorStroke,
 } from '../services/atelierDb'
@@ -62,8 +64,15 @@ import {
   getApiKey,
   type VisionActionMode,
 } from '../services/geminiService'
+import {
+  ColorSlotsControl,
+  loadSavedPalette,
+  persistPalette,
+  StrokeSizeControl,
+} from './AtelierColorPalette'
 import { MathMarkdown } from './MathMarkdown'
 import {
+  PAPER_THEMES,
   WhiteboardCanvas,
   type LassoAiAction,
   type WhiteboardBackground,
@@ -96,25 +105,8 @@ interface AnalysisFeedback {
   actionMode: VisionActionMode
 }
 
-const PEN_COLORS = [
-  { id: 'slate', label: 'Blanc cassé', value: '#F1F5F9' },
-  { id: 'emerald', label: 'Émeraude', value: '#34D399' },
-  { id: 'amber', label: 'Ambre', value: '#FBBF24' },
-  { id: 'cyan', label: 'Cyan', value: '#38BDF8' },
-] as const
-
-const HIGHLIGHTER_COLORS = [
-  { id: 'hl-yellow', label: 'Surligneur Jaune', value: '#FACC15' },
-  { id: 'hl-green', label: 'Surligneur Vert', value: '#4ADE80' },
-  { id: 'hl-blue', label: 'Surligneur Bleu', value: '#38BDF8' },
-  { id: 'hl-pink', label: 'Surligneur Rose', value: '#F472B6' },
-] as const
-
-const PEN_SIZES = [
-  { id: 'thin', label: 'Fin', value: 3, dotClass: 'h-1.5 w-1.5' },
-  { id: 'medium', label: 'Moyen', value: 6, dotClass: 'h-2.5 w-2.5' },
-  { id: 'thick', label: 'Épais', value: 11, dotClass: 'h-3.5 w-3.5' },
-] as const
+const PEN_SIZE_PRESETS = [1, 2, 3, 4, 6, 8, 10] as const
+const HIGHLIGHTER_SIZE_PRESETS = [8, 12, 16, 20, 28, 36] as const
 
 const SHAPE_OPTIONS: Array<{
   id: ShapeKind
@@ -136,7 +128,14 @@ const BACKGROUNDS: Array<{
   { id: 'dots', label: 'Points', icon: Grid3x3 },
   { id: 'grid', label: 'Grille', icon: Grid2x2 },
   { id: 'lined', label: 'Ligné', icon: AlignJustify },
-  { id: 'blank', label: 'Uni', icon: Square },
+  { id: 'blank', label: 'Vierge', icon: Square },
+]
+
+const PAPER_COLOR_OPTIONS: readonly PaperColor[] = [
+  'white',
+  'cream',
+  'slate',
+  'dark',
 ]
 
 const ACTION_BADGE_LABELS: Record<VisionActionMode, string> = {
@@ -166,6 +165,8 @@ export function AtelierView({
 }: AtelierViewProps) {
   const whiteboardRef = useRef<WhiteboardCanvasHandle | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const paperMenuRef = useRef<HTMLDivElement | null>(null)
+  const shapeMenuRef = useRef<HTMLDivElement | null>(null)
 
   // Context banner state
   const [isContextExpanded, setIsContextExpanded] = useState(
@@ -174,10 +175,11 @@ export function AtelierView({
   const [isFreeMode, setIsFreeMode] = useState<boolean>(() => !activeSession)
   const [userNote, setUserNote] = useState('')
 
-  // Fullscreen floating UI states
+  // Popovers & fullscreen UI
   const [isFloatingToolbarCollapsed, setIsFloatingToolbarCollapsed] = useState(false)
   const [isMentorDrawerOpen, setIsMentorDrawerOpen] = useState(false)
   const [isShapeMenuOpen, setIsShapeMenuOpen] = useState(false)
+  const [isPaperMenuOpen, setIsPaperMenuOpen] = useState(false)
 
   // Dexie Notebooks & Multi-page state
   const [dbReady, setDbReady] = useState(false)
@@ -204,24 +206,38 @@ export function AtelierView({
   const saveTimerRef = useRef<number | null>(null)
   const pendingSaveRef = useRef<{
     pageId: string
-    patch: Partial<Pick<AtelierPage, 'strokes' | 'background'>>
+    patch: Partial<Pick<AtelierPage, 'strokes' | 'background' | 'paperColor'>>
   } | null>(null)
 
-  // Whiteboard tool state
+  // Whiteboard tool state (4 customizable slots per tool + separate numeric sizes)
   const [tool, setTool] = useState<WhiteboardTool>('pen')
-  const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].value)
-  const [highlighterColor, setHighlighterColor] = useState<string>(
-    HIGHLIGHTER_COLORS[0].value,
-  )
-  const [size, setSize] = useState<number>(PEN_SIZES[1].value)
-  const [shapeType, setShapeType] = useState<ShapeKind>('line')
   const [background, setBackground] = useState<WhiteboardBackground>('dots')
+  const [paperColor, setPaperColor] = useState<PaperColor>('dark')
+
+  const [penSlots, setPenSlots] = useState<[string, string, string, string]>(() =>
+    loadSavedPalette('pen', true),
+  )
+  const [penSlotIndex, setPenSlotIndex] = useState(0)
+
+  const [highlighterSlots, setHighlighterSlots] = useState<
+    [string, string, string, string]
+  >(() => loadSavedPalette('highlighter', true))
+  const [highlighterSlotIndex, setHighlighterSlotIndex] = useState(0)
+
+  const [penSize, setPenSize] = useState<number>(3)
+  const [highlighterSize, setHighlighterSize] = useState<number>(16)
+
+  const [shapeType, setShapeType] = useState<ShapeKind>('line')
   const [penOnly, setPenOnly] = useState(false)
   const [historyState, setHistoryState] = useState<WhiteboardHistoryState>({
     canUndo: false,
     canRedo: false,
     isEmpty: true,
   })
+
+  // Internal Atelier clipboard (works across pages & notebooks!)
+  const [clipboardStrokes, setClipboardStrokes] = useState<VectorStroke[]>([])
+  const [copyToast, setCopyToast] = useState(false)
 
   // Photo import state
   const [importedImage, setImportedImage] = useState<ImportedImage | null>(null)
@@ -234,18 +250,39 @@ export function AtelierView({
 
   const hasApiKey = Boolean(getApiKey())
   const usingChallenge = Boolean(activeSession) && !isFreeMode
-  const activeColor = tool === 'highlighter' ? highlighterColor : penColor
+  const isHighlighterTool = tool === 'highlighter'
+  const activeColor = isHighlighterTool
+    ? highlighterSlots[highlighterSlotIndex]
+    : penSlots[penSlotIndex]
+  const activeSize = isHighlighterTool ? highlighterSize : penSize
 
   const activeNotebook =
     notebooks.find((nb) => nb.id === activeNotebookId) ?? null
   const activePageIndex = pages.findIndex((pg) => pg.id === activePageId)
   const activePage = activePageIndex >= 0 ? pages[activePageIndex] : null
 
+  // Close popovers on outside click
+  useEffect(() => {
+    if (!isPaperMenuOpen && !isShapeMenuOpen) return
+    const handleOutside = (event: PointerEvent) => {
+      const target = event.target as Node
+      if (isPaperMenuOpen && paperMenuRef.current && !paperMenuRef.current.contains(target)) {
+        setIsPaperMenuOpen(false)
+      }
+      if (isShapeMenuOpen && shapeMenuRef.current && !shapeMenuRef.current.contains(target)) {
+        setIsShapeMenuOpen(false)
+      }
+    }
+    window.addEventListener('pointerdown', handleOutside)
+    return () => window.removeEventListener('pointerdown', handleOutside)
+  }, [isPaperMenuOpen, isShapeMenuOpen])
+
   const toggleFullscreenWithBrowser = useCallback(
     (forceNext?: boolean) => {
       const next = forceNext !== undefined ? forceNext : !isFullscreen
       onToggleFullscreen(next)
       setIsShapeMenuOpen(false)
+      setIsPaperMenuOpen(false)
       try {
         if (next && !document.fullscreenElement) {
           void document.documentElement.requestFullscreen?.()
@@ -253,13 +290,13 @@ export function AtelierView({
           void document.exitFullscreen?.()
         }
       } catch {
-        // Silent ignore on browsers where Fullscreen API is unavailable (e.g. iOS Safari)
+        // Silent ignore on browsers where Fullscreen API is unavailable
       }
     },
     [isFullscreen, onToggleFullscreen],
   )
 
-  // Keyboard shortcut: 'F' toggles fullscreen, 'Escape' exits
+  // Keyboard shortcuts: 'F' toggles fullscreen, 'Escape' exits
   useEffect(() => {
     const isEditable = (target: EventTarget | null) => {
       if (!(target instanceof HTMLElement)) return false
@@ -303,7 +340,7 @@ export function AtelierView({
   const schedulePageSave = useCallback(
     (
       pageId: string,
-      patch: Partial<Pick<AtelierPage, 'strokes' | 'background'>>,
+      patch: Partial<Pick<AtelierPage, 'strokes' | 'background' | 'paperColor'>>,
     ) => {
       if (!pageId) return
 
@@ -343,6 +380,11 @@ export function AtelierView({
     [],
   )
 
+  const syncPageAppearance = useCallback((page: AtelierPage) => {
+    setBackground(page.background)
+    setPaperColor(page.paperColor ?? 'dark')
+  }, [])
+
   // Initialize IndexedDB on mount
   useEffect(() => {
     let cancelled = false
@@ -354,7 +396,7 @@ export function AtelierView({
         setPages(loadedPages)
         if (loadedPages[0]) {
           setActivePageId(loadedPages[0].id)
-          setBackground(loadedPages[0].background)
+          syncPageAppearance(loadedPages[0])
         }
         setDbReady(true)
       },
@@ -364,7 +406,7 @@ export function AtelierView({
       cancelled = true
       void flushPendingSave()
     }
-  }, [flushPendingSave])
+  }, [flushPendingSave, syncPageAppearance])
 
   // Sync mode when a new activeSession arrives from Explorer
   useEffect(() => {
@@ -387,13 +429,13 @@ export function AtelierView({
     const nextPages = await listPages(notebookId)
     let ensuredPages = nextPages
     if (ensuredPages.length === 0) {
-      const created = await createPage(notebookId, 'dots')
+      const created = await createPage(notebookId, 'dots', paperColor)
       ensuredPages = [created]
     }
     setActiveNotebookId(notebookId)
     setPages(ensuredPages)
     setActivePageId(ensuredPages[0].id)
-    setBackground(ensuredPages[0].background)
+    syncPageAppearance(ensuredPages[0])
     setImportedImage(null)
     setIsNotebooksOpen(false)
   }
@@ -408,7 +450,7 @@ export function AtelierView({
     setActiveNotebookId(notebook.id)
     setPages([firstPage])
     setActivePageId(firstPage.id)
-    setBackground(firstPage.background)
+    syncPageAppearance(firstPage)
     setNewNotebookTitle('')
     setIsNotebooksOpen(false)
   }
@@ -438,7 +480,7 @@ export function AtelierView({
       setPages(nextPages)
       if (nextPages[0]) {
         setActivePageId(nextPages[0].id)
-        setBackground(nextPages[0].background)
+        syncPageAppearance(nextPages[0])
       }
     }
   }
@@ -449,17 +491,17 @@ export function AtelierView({
     if (!target || target.id === activePageId) return
     await flushPendingSave()
     setActivePageId(target.id)
-    setBackground(target.background)
+    syncPageAppearance(target)
     setImportedImage(null)
   }
 
   const handleAddPage = async () => {
     if (!activeNotebookId) return
     await flushPendingSave()
-    const newPage = await createPage(activeNotebookId, background)
+    const newPage = await createPage(activeNotebookId, background, paperColor)
     setPages((prev) => [...prev, newPage])
     setActivePageId(newPage.id)
-    setBackground(newPage.background)
+    syncPageAppearance(newPage)
     setImportedImage(null)
   }
 
@@ -475,7 +517,7 @@ export function AtelierView({
         updatedPages.length - 1,
       )
       setActivePageId(updatedPages[nextIndex].id)
-      setBackground(updatedPages[nextIndex].background)
+      syncPageAppearance(updatedPages[nextIndex])
     }
   }
 
@@ -498,15 +540,68 @@ export function AtelierView({
     }
   }
 
-  const handleSelectColor = (nextColor: string) => {
-    if (tool === 'highlighter') {
-      setHighlighterColor(nextColor)
+  const handlePaperColorChange = (nextPaper: PaperColor) => {
+    setPaperColor(nextPaper)
+    if (activePageId) {
+      schedulePageSave(activePageId, { paperColor: nextPaper })
+    }
+    // Auto-adapt default black/white ink on slot 0 so writing stays immediately legible
+    const nextIsDark = PAPER_THEMES[nextPaper].isDark
+    setPenSlots((prev) => {
+      const first = prev[0].toUpperCase()
+      if (!nextIsDark && (first === '#F8FAFC' || first === '#FFFFFF' || first === '#F1F5F9')) {
+        const updated: [string, string, string, string] = ['#111827', prev[1], prev[2], prev[3]]
+        persistPalette('pen', updated)
+        return updated
+      }
+      if (nextIsDark && (first === '#111827' || first === '#000000' || first === '#0F172A')) {
+        const updated: [string, string, string, string] = ['#F8FAFC', prev[1], prev[2], prev[3]]
+        persistPalette('pen', updated)
+        return updated
+      }
+      return prev
+    })
+  }
+
+  const handleSelectColorSlot = (index: number) => {
+    if (isHighlighterTool) {
+      setHighlighterSlotIndex(index)
     } else {
-      setPenColor(nextColor)
+      setPenSlotIndex(index)
       if (tool !== 'shape') {
         setTool('pen')
       }
     }
+  }
+
+  const handleUpdateColorSlot = (index: number, hexColor: string) => {
+    if (isHighlighterTool) {
+      setHighlighterSlots((prev) => {
+        const next = [...prev] as [string, string, string, string]
+        next[index] = hexColor
+        persistPalette('highlighter', next)
+        return next
+      })
+    } else {
+      setPenSlots((prev) => {
+        const next = [...prev] as [string, string, string, string]
+        next[index] = hexColor
+        persistPalette('pen', next)
+        return next
+      })
+    }
+  }
+
+  const handleCopySelection = useCallback((strokes: VectorStroke[]) => {
+    setClipboardStrokes(strokes)
+    setCopyToast(true)
+    window.setTimeout(() => setCopyToast(false), 1800)
+  }, [])
+
+  const handlePasteClipboard = () => {
+    if (clipboardStrokes.length === 0) return
+    setTool('lasso')
+    whiteboardRef.current?.pasteStrokes(clipboardStrokes)
   }
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -667,7 +762,6 @@ export function AtelierView({
     }
   }
 
-  // Reusable Feedback List UI (shared between normal right column & fullscreen sliding drawer)
   const renderMentorPanelContent = () => (
     <>
       <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/10 pb-3">
@@ -795,10 +889,13 @@ export function AtelierView({
 
   // Shared drawing tools toolbar items
   const renderDrawingToolbarItems = (compact: boolean) => {
-    const colorSwatches = tool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS
     const activeShapeMeta =
       SHAPE_OPTIONS.find((s) => s.id === shapeType) ?? SHAPE_OPTIONS[0]
     const ActiveShapeIcon = activeShapeMeta.icon
+    const activeBgMeta =
+      BACKGROUNDS.find((b) => b.id === background) ?? BACKGROUNDS[0]
+    const ActiveBgIcon = activeBgMeta.icon
+    const currentPaperTheme = PAPER_THEMES[paperColor]
 
     return (
       <>
@@ -839,7 +936,7 @@ export function AtelierView({
           </button>
 
           {/* Formes vectorielles avec sous-menu */}
-          <div className="relative">
+          <div ref={shapeMenuRef} className="relative">
             <button
               type="button"
               title={`Formes (${activeShapeMeta.label})`}
@@ -847,6 +944,7 @@ export function AtelierView({
               onClick={() => {
                 setTool('shape')
                 setIsShapeMenuOpen((prev) => !prev)
+                setIsPaperMenuOpen(false)
               }}
               className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
                 tool === 'shape'
@@ -863,7 +961,7 @@ export function AtelierView({
             </button>
 
             {isShapeMenuOpen && (
-              <div className="absolute top-9 left-0 z-40 w-44 rounded-xl border border-white/15 bg-[#0E1420] p-1.5 shadow-2xl backdrop-blur-md">
+              <div className="absolute top-9 left-0 z-50 w-44 rounded-xl border border-white/15 bg-[#0E1420] p-1.5 shadow-2xl backdrop-blur-md">
                 {SHAPE_OPTIONS.map((opt) => {
                   const Icon = opt.icon
                   const isActive = tool === 'shape' && shapeType === opt.id
@@ -893,7 +991,7 @@ export function AtelierView({
 
           <button
             type="button"
-            title="Lasso (sélectionner, déplacer ou analyser par IA)"
+            title="Lasso / Sélecteur (cliquer une forme ou entourer des traits)"
             aria-label="Lasso"
             onClick={() => {
               setTool('lasso')
@@ -926,66 +1024,34 @@ export function AtelierView({
           </button>
         </div>
 
-        {/* Couleurs (adaptées au Stylo ou Surligneur) */}
-        <div
-          className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
-          role="group"
-          aria-label="Couleurs"
-        >
-          {colorSwatches.map((swatch) => {
-            const isSelected =
-              (tool === 'pen' || tool === 'highlighter' || tool === 'shape') &&
-              activeColor === swatch.value
-            return (
-              <button
-                key={swatch.id}
-                type="button"
-                title={swatch.label}
-                aria-label={swatch.label}
-                onClick={() => handleSelectColor(swatch.value)}
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-transform ${
-                  isSelected
-                    ? 'scale-105 bg-white/10 ring-2 ring-emerald-400/70'
-                    : 'hover:bg-white/5'
-                }`}
-              >
-                <span
-                  className={`h-4 w-4 rounded-full border border-white/20 ${
-                    tool === 'highlighter' ? 'opacity-75' : ''
-                  }`}
-                  style={{ backgroundColor: swatch.value }}
-                />
-              </button>
-            )
-          })}
-        </div>
+        {/* Palette 4 slots personnalisables (Stylo/Formes vs Surligneur) */}
+        <ColorSlotsControl
+          slots={isHighlighterTool ? highlighterSlots : penSlots}
+          activeSlotIndex={isHighlighterTool ? highlighterSlotIndex : penSlotIndex}
+          isHighlighter={isHighlighterTool}
+          isToolColorActive={
+            tool === 'pen' || tool === 'highlighter' || tool === 'shape'
+          }
+          onSelectSlot={handleSelectColorSlot}
+          onUpdateSlotColor={handleUpdateColorSlot}
+        />
 
-        {/* Épaisseurs */}
-        <div
-          className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
-          role="group"
-          aria-label="Épaisseur du trait"
-        >
-          {PEN_SIZES.map((preset) => {
-            const isSelected = size === preset.value
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                title={preset.label}
-                aria-label={`Épaisseur ${preset.label}`}
-                onClick={() => setSize(preset.value)}
-                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-                  isSelected
-                    ? 'bg-emerald-500/20 text-emerald-300'
-                    : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                }`}
-              >
-                <span className={`rounded-full bg-current ${preset.dotClass}`} />
-              </button>
-            )
-          })}
-        </div>
+        {/* Épaisseur chiffrée + popover (mémoire séparée Stylo vs Surligneur) */}
+        <StrokeSizeControl
+          value={activeSize}
+          min={isHighlighterTool ? 6 : 1}
+          max={isHighlighterTool ? 48 : 24}
+          presets={isHighlighterTool ? HIGHLIGHTER_SIZE_PRESETS : PEN_SIZE_PRESETS}
+          label={isHighlighterTool ? 'Surligneur' : 'Stylo'}
+          color={activeColor}
+          onChange={(next) => {
+            if (isHighlighterTool) {
+              setHighlighterSize(next)
+            } else {
+              setPenSize(next)
+            }
+          }}
+        />
 
         {/* Undo / Redo / Effacer */}
         <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
@@ -1023,33 +1089,99 @@ export function AtelierView({
           )}
         </div>
 
-        {/* Fond : Points / Grille / Ligné / Uni */}
-        <div
-          className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
-          role="group"
-          aria-label="Fond du tableau"
-        >
-          {BACKGROUNDS.map((bg) => {
-            const Icon = bg.icon
-            const isSelected = background === bg.id
-            return (
-              <button
-                key={bg.id}
-                type="button"
-                title={`Fond ${bg.label}`}
-                aria-label={`Fond ${bg.label}`}
-                onClick={() => handleBackgroundChange(bg.id)}
-                className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
-                  isSelected
-                    ? 'bg-white/10 text-slate-100'
-                    : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {!compact && <span className="hidden xl:inline">{bg.label}</span>}
-              </button>
-            )
-          })}
+        {/* Bouton Coller (visible quand le presse-papiers interne contient une sélection) */}
+        {clipboardStrokes.length > 0 && !importedImage && (
+          <button
+            type="button"
+            onClick={handlePasteClipboard}
+            title="Coller la sélection copiée sur cette page"
+            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-2.5 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/25"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" />
+            <span>Coller</span>
+          </button>
+        )}
+
+        {/* Popover Feuille : Motif (Points/Grille/Ligné/Vierge) + Couleur de feuille */}
+        <div ref={paperMenuRef} className="relative">
+          <button
+            type="button"
+            title={`Feuille : ${activeBgMeta.label} · ${currentPaperTheme.label}`}
+            onClick={() => {
+              setIsPaperMenuOpen((prev) => !prev)
+              setIsShapeMenuOpen(false)
+            }}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+              isPaperMenuOpen
+                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-white/20'
+            }`}
+          >
+            <span
+              className="h-3.5 w-3.5 rounded-sm border border-slate-400/50"
+              style={{ backgroundColor: currentPaperTheme.bg }}
+            />
+            <ActiveBgIcon className="h-3.5 w-3.5 text-slate-300" />
+            {!compact && <span className="hidden xl:inline">Feuille</span>}
+            <ChevronDown className="h-3 w-3 opacity-70" />
+          </button>
+
+          {isPaperMenuOpen && (
+            <div className="absolute top-10 right-0 z-50 w-64 rounded-2xl border border-white/15 bg-[#0E1420] p-3 shadow-2xl backdrop-blur-md sm:left-0 sm:right-auto">
+              <p className="mb-2 text-[11px] font-medium text-slate-400">
+                Motif de la page
+              </p>
+              <div className="mb-3 grid grid-cols-2 gap-1.5">
+                {BACKGROUNDS.map((bg) => {
+                  const Icon = bg.icon
+                  const selected = background === bg.id
+                  return (
+                    <button
+                      key={bg.id}
+                      type="button"
+                      onClick={() => handleBackgroundChange(bg.id)}
+                      className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                        selected
+                          ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                          : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:border-white/20'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span>{bg.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+
+              <p className="mb-2 border-t border-white/10 pt-2.5 text-[11px] font-medium text-slate-400">
+                Couleur de feuille
+              </p>
+              <div className="grid grid-cols-2 gap-1.5">
+                {PAPER_COLOR_OPTIONS.map((pc) => {
+                  const theme = PAPER_THEMES[pc]
+                  const selected = paperColor === pc
+                  return (
+                    <button
+                      key={pc}
+                      type="button"
+                      onClick={() => handlePaperColorChange(pc)}
+                      className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                        selected
+                          ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                          : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:border-white/20'
+                      }`}
+                    >
+                      <span
+                        className="h-4 w-4 shrink-0 rounded-full border border-slate-400/60"
+                        style={{ backgroundColor: theme.bg }}
+                      />
+                      <span className="truncate">{theme.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Toggle Mode Stylet seul */}
@@ -1082,7 +1214,6 @@ export function AtelierView({
   if (isFullscreen) {
     return (
       <div className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#0B0F17]">
-        {/* Toile plein écran */}
         <div className="relative h-full w-full flex-1">
           {activePage ? (
             <WhiteboardCanvas
@@ -1091,19 +1222,27 @@ export function AtelierView({
               initialStrokes={activePage.strokes}
               tool={tool}
               color={activeColor}
-              size={size}
+              size={activeSize}
               shapeType={shapeType}
               background={background}
+              paperColor={paperColor}
               penOnly={penOnly}
               onHistoryChange={handleHistoryChange}
               onStrokesChange={handleStrokesChange}
               onLassoAiAction={(action, ids) => void handleLassoAiAction(action, ids)}
+              onCopySelection={handleCopySelection}
               className="rounded-none"
             />
           ) : (
             <div className="flex h-full w-full items-center justify-center text-xs text-slate-500">
               <Loader2 className="mr-2 h-4 w-4 animate-spin text-emerald-400" />
               Ouverture du cahier…
+            </div>
+          )}
+
+          {copyToast && (
+            <div className="pointer-events-none fixed bottom-16 left-1/2 z-40 -translate-x-1/2 rounded-full border border-emerald-400/35 bg-[#0E1420]/95 px-3.5 py-1.5 text-xs font-medium text-emerald-300 shadow-lg backdrop-blur-md">
+              Sélection copiée — changez de page et cliquez sur Coller
             </div>
           )}
 
@@ -1130,7 +1269,7 @@ export function AtelierView({
                 </button>
               </div>
             ) : (
-              <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-[#0E1420]/90 px-2.5 py-2 shadow-2xl backdrop-blur-md">
+              <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-[#0E1420]/92 px-2.5 py-2 shadow-2xl backdrop-blur-md">
                 {renderDrawingToolbarItems(true)}
 
                 {/* Sélecteur de page compact */}
@@ -1202,7 +1341,6 @@ export function AtelierView({
                   )}
                 </button>
 
-                {/* Replier barre / Quitter plein écran */}
                 <button
                   type="button"
                   title="Replier la barre"
@@ -1227,7 +1365,7 @@ export function AtelierView({
             )}
           </div>
 
-          {/* Tiroir coulissant Retour du Mentor (droite en paysage, bas en portrait) */}
+          {/* Tiroir coulissant Retour du Mentor */}
           {isMentorDrawerOpen && (
             <aside className="fixed inset-x-0 bottom-0 z-40 flex h-[52dvh] flex-col rounded-t-2xl border-t border-white/15 bg-[#131A26]/95 p-4 shadow-2xl backdrop-blur-md md:inset-y-0 md:right-0 md:left-auto md:h-auto md:w-[400px] md:rounded-t-none md:rounded-l-2xl md:border-t-0 md:border-l">
               {renderMentorPanelContent()}
@@ -1264,7 +1402,7 @@ export function AtelierView({
         </div>
       )}
 
-      {/* Barre compacte Cahiers & Multi-pages (IndexedDB / Dexie) */}
+      {/* Barre compacte Cahiers & Multi-pages */}
       <section className="rounded-2xl border border-white/10 bg-[#131A26]">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
           <div className="flex items-center gap-2">
@@ -1362,7 +1500,6 @@ export function AtelierView({
               </button>
             )}
 
-            {/* Bouton Plein écran bien visible */}
             <button
               type="button"
               onClick={() => toggleFullscreenWithBrowser(true)}
@@ -1624,12 +1761,11 @@ export function AtelierView({
       {/* Grille principale : Ardoise (~65%) + Retour du Mentor (~35%) */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.85fr)_minmax(320px,1fr)] lg:items-start">
         {/* Colonne gauche : Barre d'outils + Ardoise / Photo */}
-        <section className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#131A26]">
-          {/* Barre d'outils compacte */}
-          <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-[#0E1420] px-3 py-2.5">
+        <section className="flex flex-col rounded-2xl border border-white/10 bg-[#131A26]">
+          {/* Barre d'outils compacte (overflow-visible pour les popovers) */}
+          <div className="flex flex-wrap items-center gap-2 rounded-t-2xl border-b border-white/10 bg-[#0E1420] px-3 py-2.5">
             {renderDrawingToolbarItems(false)}
 
-            {/* Bouton Importer photo */}
             <input
               ref={fileInputRef}
               type="file"
@@ -1657,15 +1793,17 @@ export function AtelierView({
                   initialStrokes={activePage.strokes}
                   tool={tool}
                   color={activeColor}
-                  size={size}
+                  size={activeSize}
                   shapeType={shapeType}
                   background={background}
+                  paperColor={paperColor}
                   penOnly={penOnly}
                   onHistoryChange={handleHistoryChange}
                   onStrokesChange={handleStrokesChange}
                   onLassoAiAction={(action, ids) =>
                     void handleLassoAiAction(action, ids)
                   }
+                  onCopySelection={handleCopySelection}
                   className="rounded-none"
                 />
               ) : (
@@ -1675,6 +1813,12 @@ export function AtelierView({
                 </div>
               )}
             </div>
+
+            {copyToast && (
+              <div className="pointer-events-none absolute bottom-12 left-1/2 z-30 -translate-x-1/2 rounded-full border border-emerald-400/35 bg-[#0E1420]/95 px-3.5 py-1.5 text-xs font-medium text-emerald-300 shadow-lg backdrop-blur-md">
+                Sélection copiée — cliquez sur Coller sur n&apos;importe quelle page
+              </div>
+            )}
 
             {importedImage && (
               <div className="flex h-full w-full flex-col bg-[#0B0F17] p-4">
@@ -1706,7 +1850,7 @@ export function AtelierView({
 
             {!importedImage && activePage && historyState.isEmpty && (
               <div className="pointer-events-none absolute inset-x-0 bottom-12 flex justify-center px-4 sm:bottom-4">
-                <span className="rounded-full border border-white/10 bg-[#0B0F17]/85 px-3.5 py-1.5 text-center text-xs text-slate-400 backdrop-blur-sm">
+                <span className="rounded-full border border-white/10 bg-[#0B0F17]/85 px-3.5 py-1.5 text-center text-xs text-slate-300 backdrop-blur-sm">
                   {penOnly
                     ? 'Stylet seul : écrivez au stylet · 1 doigt déplace · 2 doigts zooment'
                     : 'Cliquez sur Plein écran (F) pour écrire sur toute la tablette'}
@@ -1716,7 +1860,7 @@ export function AtelierView({
           </div>
 
           {/* Barre d'action inférieure */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#0E1420] px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-white/10 bg-[#0E1420] px-4 py-3">
             <p className="text-xs text-slate-400">
               {importedImage
                 ? 'Source active : photo importée'
