@@ -56,9 +56,8 @@ function buildLiveSystemPrompt(
   }
 
   const conceptTitle = concept?.title ?? 'le concept scientifique choisi par l’utilisateur'
-  const conceptSummary = concept?.phenomenonMarkdown
-    ? concept.phenomenonMarkdown.replace(/\s+/g, ' ').slice(0, 650)
-    : ''
+  const rawSummary = concept?.sourceDigest || concept?.phenomenonMarkdown || ''
+  const conceptSummary = rawSummary ? rawSummary.replace(/\s+/g, ' ').slice(0, 650) : ''
 
   return `Tu participes à un Défi Feynman (Effet Protégé) dans Tafakkur Lab : les rôles sont inversés !
 Tu joues un étudiant curieux, attentif et bienveillant qui découvre le sujet : "${conceptTitle}".

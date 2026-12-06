@@ -39,9 +39,37 @@ export interface PretestState {
   completedAt?: number
 }
 
+export interface ModelingStepCheckpoint {
+  question: string
+  hint: string
+  expectedIdea: string
+}
+
 export interface ModelingStepBlock {
   title: string
   markdown: string
+  checkpoint?: ModelingStepCheckpoint
+}
+
+export interface SourceDocumentMeta {
+  id: string
+  name: string
+  kind: 'text' | 'pdf' | 'image' | 'atelier'
+  pageRange?: string
+  mode?: 'text-eco' | 'vision'
+}
+
+export interface ProfessorIntermediateStep {
+  question: string
+  hint: string
+  keyIdea: string
+}
+
+export interface ProfessorQuestionItem {
+  id: string
+  originalQuestion: string
+  userAttemptStatus?: 'none' | 'partial' | 'correct' | 'to_fix'
+  intermediateSteps: ProfessorIntermediateStep[]
 }
 
 export interface AtelierRecallFeedback {
@@ -98,6 +126,9 @@ export interface ExplorationSession {
   pretestHints?: string[]
   modelingSteps?: ModelingStepBlock[]
   visualChallenge?: string
+  sourceDocuments?: SourceDocumentMeta[]
+  sourceDigest?: string
+  professorQuestions?: ProfessorQuestionItem[]
   cognitiveJourney?: CognitiveJourney
 }
 

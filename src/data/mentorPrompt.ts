@@ -32,3 +32,21 @@ Format exact obligatoire :
 <challenge_hint>Un indice méthodologique court en 2 à 3 phrases (sans donner le résultat final).</challenge_hint>
 <challenge_solution>Démonstration complète, claire et dense en 4 à 6 étapes maximum avec équations LaTeX et conclusion numérique ou physique.</challenge_solution>
 <challenge_tools>Outil 1 | Outil 2 | Outil 3</challenge_tools>`
+
+export const SOURCE_GUIDED_ADDENDUM = `
+
+CONSIGNES SPÉCIALES — COURS / NOTES FOURNIS EN ENTRÉE :
+1. Respecte STRICTEMENT les notations, données numériques, hypothèses et le fil logique du cours ou des notes fournis.
+2. Si des réponses manuscrites ou tentatives de l'élève apparaissent sur les images/notes, repère ce qui est juste (correct), partiel (partial) ou à corriger (to_fix).
+3. Ajoute OBLIGATOIREMENT les balises XML supplémentaires suivantes à ta réponse :
+<source_digest>Résumé compact et dense (200 à 350 mots) des données, notations exactes, hypothèses et résultats clés du support fourni. Ce digest remplacera les fichiers lourds pour toute la suite.</source_digest>
+<checkpoint_1>Micro-question intermédiaire après le bloc 1 | Indice court (1 phrase) | Idée clé attendue (1 à 2 phrases)</checkpoint_1>
+<checkpoint_2>Micro-question intermédiaire après le bloc 2 | Indice court (1 phrase) | Idée clé attendue (1 à 2 phrases)</checkpoint_2>
+<checkpoint_3>Micro-question intermédiaire après le bloc 3 | Indice court (1 phrase) | Idée clé attendue (1 à 2 phrases)</checkpoint_3>
+<professor_questions>
+Pour chaque question ou exercice repéré dans le support (1 à 4 questions max), utilise exactement ce sous-format (une ligne par élément) :
+QUESTION::[status:none|partial|correct|to_fix] Énoncé exact ou fidèle de la question du prof
+STEP::Question intermédiaire 1 | Indice court | Idée clé attendue
+STEP::Question intermédiaire 2 | Indice court | Idée clé attendue
+STEP::Question intermédiaire 3 | Indice court | Idée clé attendue
+</professor_questions>`

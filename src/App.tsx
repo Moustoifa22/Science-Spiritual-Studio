@@ -50,6 +50,9 @@ function AppShell() {
   )
   const [isAtelierFullscreen, setIsAtelierFullscreen] = useState(false)
   const [startBlankSheetNonce, setStartBlankSheetNonce] = useState(0)
+  const [focusedAtelierQuestion, setFocusedAtelierQuestion] = useState<string | null>(
+    null,
+  )
   const [targetAtelierPage, setTargetAtelierPage] = useState<{
     notebookId: string
     pageId: string
@@ -82,7 +85,7 @@ function AppShell() {
   const handleOpenInAtelier = useCallback(
     async (
       session: ExplorationSession,
-      options?: { blankSheet?: boolean },
+      options?: { blankSheet?: boolean; focusQuestion?: string },
     ) => {
       try {
         const { notebookId, pageId } = await ensureLinkedAtelierPage({
@@ -112,12 +115,14 @@ function AppShell() {
         refreshLibraryCount()
         setActiveSession(updatedSession)
         setTargetAtelierPage({ notebookId, pageId })
+        setFocusedAtelierQuestion(options?.focusQuestion ?? null)
         if (options?.blankSheet) {
           setStartBlankSheetNonce((n) => n + 1)
         }
         setActiveTab('atelier')
       } catch {
         setActiveSession(session)
+        setFocusedAtelierQuestion(options?.focusQuestion ?? null)
         if (options?.blankSheet) {
           setStartBlankSheetNonce((n) => n + 1)
         }
@@ -339,6 +344,7 @@ function AppShell() {
             activeSession={activeSession}
             targetPage={targetAtelierPage}
             initialBlankSheetNonce={startBlankSheetNonce}
+            focusedQuestion={focusedAtelierQuestion}
             onUpdateSession={handleUpdateSession}
             onBackToExplore={() => handleSelectTab('explorer')}
             isFullscreen={isAtelierFullscreen}

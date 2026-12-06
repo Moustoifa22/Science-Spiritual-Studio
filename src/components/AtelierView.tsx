@@ -115,6 +115,7 @@ export interface AtelierViewProps {
   activeSession: ExplorationSession | null
   targetPage?: { notebookId: string; pageId: string } | null
   initialBlankSheetNonce?: number
+  focusedQuestion?: string | null
   onUpdateSession?: (session: ExplorationSession) => void
   onBackToExplore?: () => void
   isFullscreen: boolean
@@ -188,6 +189,7 @@ export function AtelierView({
   activeSession,
   targetPage,
   initialBlankSheetNonce,
+  focusedQuestion,
   onUpdateSession,
   onBackToExplore,
   isFullscreen,
@@ -496,6 +498,16 @@ export function AtelierView({
       setIsContextExpanded(true)
     }
   }, [initialBlankSheetNonce, activeSession?.id])
+
+  // Pre-fill Vision note when launched from a specific professor question
+  useEffect(() => {
+    if (focusedQuestion?.trim()) {
+      setIsFreeMode(false)
+      setIsBlankSheetMode(false)
+      setIsContextExpanded(true)
+      setUserNote(`Question du cours : ${focusedQuestion.trim()}`)
+    }
+  }, [focusedQuestion])
 
   // Auto-open linked notebook & page when navigating from Explorer / Library
   useEffect(() => {

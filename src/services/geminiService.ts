@@ -1,4 +1,8 @@
-import { MENTOR_SYSTEM_PROMPT, SESSION_FORMAT_INSTRUCTION } from '../data/mentorPrompt'
+import {
+  MENTOR_SYSTEM_PROMPT,
+  SESSION_FORMAT_INSTRUCTION,
+  SOURCE_GUIDED_ADDENDUM,
+} from '../data/mentorPrompt'
 import type {
   AtelierRecallFeedback,
   CognitiveJourney,
@@ -6,9 +10,16 @@ import type {
   ExplorationSession,
   FeynmanOralVerdict,
   ModelingStepBlock,
+  ModelingStepCheckpoint,
+  ProfessorIntermediateStep,
+  ProfessorQuestionItem,
   ScienceDomainId,
   SessionMessage,
 } from '../engine/sessionTypes'
+import {
+  toSourceDocumentsMeta,
+  type CourseSourcePayload,
+} from './courseSourceService'
 
 const API_KEY_STORAGE_KEY = 'tafakkur_gemini_api_key_v1'
 const MODEL_STORAGE_KEY = 'tafakkur_gemini_model_v1'
@@ -31,9 +42,11 @@ export interface CallGeminiParams {
   systemInstruction?: string
   imageBase64?: string
   mimeType?: string
+  images?: Array<{ base64: string; mimeType?: string }>
   expectJson?: boolean
   maxOutputTokens?: number
   timeoutMs?: number
+  preferredModelSequence?: string[]
 }
 
 export interface CallGeminiChatParams {
@@ -237,6 +250,18 @@ function buildRequestBody(params: CallGeminiParams): Record<string, unknown> {
     })
   }
 
+  if (params.images && params.images.length > 0) {
+    for (const img of params.images) {
+      if (!img.base64) continue
+      parts.push({
+        inline_data: {
+          mime_type: img.mimeType || 'image/jpeg',
+          data: normalizeBase64(img.base64),
+        },
+      })
+    }
+  }
+
   return attachCommonConfig(
     {
       contents: [
@@ -264,6 +289,7 @@ function buildChatRequestBody(params: CallGeminiChatParams): Record<string, unkn
 async function executeGeminiRequest(
   requestBody: Record<string, unknown>,
   timeoutMs: number,
+  overrideModels?: string[],
 ): Promise<GeminiCallResult> {
   const apiKey = getApiKey()
   if (!apiKey) {
@@ -273,7 +299,10 @@ async function executeGeminiRequest(
     }
   }
 
-  const models = buildModelSequence(getSelectedModel())
+  const models =
+    overrideModels && overrideModels.length > 0
+      ? overrideModels
+      : buildModelSequence(getSelectedModel())
   const errors: string[] = []
 
   for (const model of models) {
@@ -361,7 +390,11 @@ async function executeGeminiRequest(
 
 export async function callGemini(params: CallGeminiParams): Promise<GeminiCallResult> {
   const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  return executeGeminiRequest(buildRequestBody(params), timeoutMs)
+  return executeGeminiRequest(
+    buildRequestBody(params),
+    timeoutMs,
+    params.preferredModelSequence,
+  )
 }
 
 export async function callGeminiChat(
@@ -405,6 +438,7 @@ const SESSION_XML_TAGS = [
   'modeling_step_1',
   'modeling_step_2',
   'modeling_step_3',
+  'modeling_step_4',
   'phenomenon',
   'contemplation',
   'visual_challenge',
@@ -413,13 +447,79 @@ const SESSION_XML_TAGS = [
   'challenge_hint',
   'challenge_solution',
   'challenge_tools',
+  'source_digest',
+  'checkpoint_1',
+  'checkpoint_2',
+  'checkpoint_3',
+  'checkpoint_4',
+  'professor_questions',
 ] as const
 
 const MODELING_STEP_TITLES = [
   '1. Intuition & Mécanisme physique',
   '2. Mise en équation pas à pas',
   '3. Ordres de grandeur & Applications ingénieur',
+  '4. Approfondissement & Synthèse du cours',
 ] as const
+
+function parseCheckpointTag(raw: string): ModelingStepCheckpoint | undefined {
+  if (!raw.trim()) return undefined
+  const parts = raw
+    .split('|')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0)
+  if (parts.length === 0) return undefined
+  return {
+    question: parts[0],
+    hint: parts[1] ?? 'Appuie-toi sur les grandeurs et hypothèses du bloc précédent.',
+    expectedIdea: parts[2] ?? parts[1] ?? 'Vérifie la cohérence physique et les unités.',
+  }
+}
+
+function parseProfessorQuestions(raw: string): ProfessorQuestionItem[] {
+  if (!raw.trim()) return []
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+
+  const results: ProfessorQuestionItem[] = []
+  let current: ProfessorQuestionItem | null = null
+
+  for (const line of lines) {
+    if (/^QUESTION::/i.test(line)) {
+      if (current) results.push(current)
+      let body = line.replace(/^QUESTION::/i, '').trim()
+      let status: ProfessorQuestionItem['userAttemptStatus'] = 'none'
+      const statusMatch = body.match(/^\[status:(none|partial|correct|to_fix)\]\s*/i)
+      if (statusMatch) {
+        status = statusMatch[1].toLowerCase() as ProfessorQuestionItem['userAttemptStatus']
+        body = body.slice(statusMatch[0].length).trim()
+      }
+      current = {
+        id: `pq-${results.length + 1}`,
+        originalQuestion: body,
+        userAttemptStatus: status,
+        intermediateSteps: [],
+      }
+    } else if (/^STEP::/i.test(line) && current) {
+      const parts = line
+        .replace(/^STEP::/i, '')
+        .split('|')
+        .map((p) => p.trim())
+      if (parts[0]) {
+        const step: ProfessorIntermediateStep = {
+          question: parts[0],
+          hint: parts[1] || 'Pose d’abord le bilan ou le schéma des grandeurs en jeu.',
+          keyIdea: parts[2] || 'Identifie la relation directe entre les données du cours.',
+        }
+        current.intermediateSteps.push(step)
+      }
+    }
+  }
+  if (current) results.push(current)
+  return results.filter((q) => q.originalQuestion.length > 0)
+}
 
 const PRETEST_FEEDBACK_SYSTEM_PROMPT = `Tu es le Mentor bienveillant de Tafakkur Lab. L'élève vient de répondre à une question de pré-test d'intuition physique AVANT de lire le cours.
 Consignes strictes :
@@ -466,21 +566,60 @@ function createSessionId(): string {
 export async function generateExplorationSession(params: {
   topicPrompt: string
   domain: ScienceDomainId | 'libre'
+  sources?: CourseSourcePayload[]
 }): Promise<GenerateSessionResult> {
   const cleanedPrompt = params.topicPrompt.trim()
-  if (!cleanedPrompt) {
+  const sources = params.sources ?? []
+  const hasSources = sources.length > 0
+
+  if (!cleanedPrompt && !hasSources) {
     return {
       ok: false,
-      error: 'Veuillez saisir un sujet ou une question à explorer.',
+      error: 'Veuillez saisir un sujet ou ajouter un support de cours à explorer.',
     }
   }
 
+  const promptSections: string[] = []
+  if (cleanedPrompt) {
+    promptSections.push(`Consigne / sujet demandé : ${cleanedPrompt}`)
+  } else {
+    promptSections.push(
+      'Analyse les supports de cours joints ci-dessous, déduis automatiquement le titre du concept et construis le parcours cognitif guidé complet.',
+    )
+  }
+
+  const attachedImages: Array<{ base64: string; mimeType?: string }> = []
+  if (hasSources) {
+    for (const src of sources) {
+      if (src.textContent?.trim()) {
+        const header = src.pageRange
+          ? `--- SOURCE (${src.name}, ${src.pageRange}) ---`
+          : `--- SOURCE (${src.name}) ---`
+        promptSections.push(`${header}\n${src.textContent.trim()}`)
+      }
+      if (src.images && src.images.length > 0) {
+        const labels = src.images
+          .map((im) => im.label || src.name)
+          .join(', ')
+        promptSections.push(`[Images jointes pour lecture unique : ${labels}]`)
+        for (const im of src.images) {
+          attachedImages.push({ base64: im.base64, mimeType: im.mimeType })
+        }
+      }
+    }
+  }
+
+  const systemInstruction = hasSources
+    ? `${MENTOR_SYSTEM_PROMPT}\n\n${SESSION_FORMAT_INSTRUCTION}${SOURCE_GUIDED_ADDENDUM}`
+    : `${MENTOR_SYSTEM_PROMPT}\n\n${SESSION_FORMAT_INSTRUCTION}`
+
   const result = await callGemini({
-    prompt: cleanedPrompt,
-    systemInstruction: `${MENTOR_SYSTEM_PROMPT}\n\n${SESSION_FORMAT_INSTRUCTION}`,
+    prompt: promptSections.join('\n\n'),
+    systemInstruction,
+    images: attachedImages.length > 0 ? attachedImages : undefined,
     expectJson: false,
-    maxOutputTokens: 4096,
-    timeoutMs: 45000,
+    maxOutputTokens: hasSources ? 5200 : 4096,
+    timeoutMs: hasSources ? 60000 : 45000,
   })
 
   if (!result.ok || !result.text) {
@@ -491,7 +630,11 @@ export async function generateExplorationSession(params: {
   }
 
   const rawText = result.text.trim()
-  const title = extractXmlTag(rawText, 'title') || cleanedPrompt.slice(0, 80)
+  const title =
+    extractXmlTag(rawText, 'title') ||
+    cleanedPrompt.slice(0, 80) ||
+    sources[0]?.name.replace(/\.[^.]+$/, '') ||
+    'Exploration de cours'
   const pretestQuestion = extractXmlTag(rawText, 'pretest_question') || undefined
   const rawPretestHints = extractXmlTag(rawText, 'pretest_hints')
   const pretestHints = rawPretestHints
@@ -501,15 +644,34 @@ export async function generateExplorationSession(params: {
         .filter((item) => item.length > 0)
     : []
 
-  const step1 = extractXmlTag(rawText, 'modeling_step_1')
-  const step2 = extractXmlTag(rawText, 'modeling_step_2')
-  const step3 = extractXmlTag(rawText, 'modeling_step_3')
-  const modelingSteps: ModelingStepBlock[] = [step1, step2, step3]
+  const stepContents = [
+    extractXmlTag(rawText, 'modeling_step_1'),
+    extractXmlTag(rawText, 'modeling_step_2'),
+    extractXmlTag(rawText, 'modeling_step_3'),
+    extractXmlTag(rawText, 'modeling_step_4'),
+  ]
+  const checkpointContents = [
+    extractXmlTag(rawText, 'checkpoint_1'),
+    extractXmlTag(rawText, 'checkpoint_2'),
+    extractXmlTag(rawText, 'checkpoint_3'),
+    extractXmlTag(rawText, 'checkpoint_4'),
+  ]
+
+  const modelingSteps: ModelingStepBlock[] = stepContents
     .map((markdown, idx) => ({
       title: MODELING_STEP_TITLES[idx],
       markdown: markdown.trim(),
+      checkpoint: parseCheckpointTag(checkpointContents[idx] ?? ''),
     }))
     .filter((block) => block.markdown.length > 0)
+
+  const sourceDigest = extractXmlTag(rawText, 'source_digest') || undefined
+  const professorQuestions = parseProfessorQuestions(
+    extractXmlTag(rawText, 'professor_questions'),
+  )
+  const linkedAtelierSource = sources.find(
+    (src) => src.kind === 'atelier' && src.notebookId && src.pageId,
+  )
 
   const rawPhenomenon = extractXmlTag(rawText, 'phenomenon')
   const phenomenonMarkdown =
@@ -567,6 +729,8 @@ export async function generateExplorationSession(params: {
           feedback: '',
         }
       : undefined,
+    linkedNotebookId: linkedAtelierSource?.notebookId,
+    linkedPageId: linkedAtelierSource?.pageId,
     masteryScore: 0,
   }
 
@@ -586,6 +750,10 @@ export async function generateExplorationSession(params: {
     pretestHints: pretestHints.length > 0 ? pretestHints : undefined,
     modelingSteps: modelingSteps.length > 0 ? modelingSteps : undefined,
     visualChallenge,
+    sourceDocuments: hasSources ? toSourceDocumentsMeta(sources) : undefined,
+    sourceDigest,
+    professorQuestions:
+      professorQuestions.length > 0 ? professorQuestions : undefined,
     cognitiveJourney,
   }
 
@@ -1178,4 +1346,41 @@ export async function evaluateInterleavingAnswer(
     },
     modelUsed: res.modelUsed,
   }
+}
+
+const LITE_MODEL_SEQUENCE = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+]
+
+/**
+ * Micro-vérification ultra-légère d'une question intermédiaire (routage prioritaire modèles lite).
+ */
+export async function evaluateCheckpointAnswer(params: {
+  conceptTitle: string
+  question: string
+  expectedIdea: string
+  userAnswer: string
+}): Promise<GeminiCallResult> {
+  const answer = params.userAnswer.trim()
+  if (!answer) {
+    return { ok: false, error: 'Écris une courte réponse avant de vérifier.' }
+  }
+
+  const prompt = [
+    `Concept : ${params.conceptTitle}`,
+    `Question : ${params.question}`,
+    `Idée clé attendue : ${params.expectedIdea}`,
+    `Réponse de l'élève : "${answer}"`,
+    `Dis en 2 à 3 lignes maximum (français, LaTeX $...$ si besoin) si c'est juste, partiel ou à corriger, et donne le point précis qui manque si besoin.`,
+  ].join('\n')
+
+  return callGemini({
+    prompt,
+    maxOutputTokens: 180,
+    timeoutMs: 20000,
+    preferredModelSequence: LITE_MODEL_SEQUENCE,
+  })
 }

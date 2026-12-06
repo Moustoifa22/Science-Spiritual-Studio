@@ -8,10 +8,14 @@ import type {
   FeynmanOralState,
   FeynmanOralVerdict,
   ModelingStepBlock,
+  ModelingStepCheckpoint,
   PretestState,
+  ProfessorIntermediateStep,
+  ProfessorQuestionItem,
   SavedLibraryItem,
   ScienceDomainId,
   SessionMessage,
+  SourceDocumentMeta,
 } from '../engine/sessionTypes'
 
 import {
@@ -144,16 +148,115 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
             typeof (step as Record<string, unknown>).markdown === 'string' &&
             ((step as Record<string, unknown>).markdown as string).trim().length > 0,
         )
-        .map((step) => ({
-          title: step.title.trim(),
-          markdown: step.markdown.trim(),
-        }))
+        .map((step) => {
+          const rawCp = (step as unknown as Record<string, unknown>).checkpoint
+          let checkpoint: ModelingStepCheckpoint | undefined
+          if (rawCp && typeof rawCp === 'object') {
+            const cp = rawCp as Record<string, unknown>
+            if (typeof cp.question === 'string' && cp.question.trim()) {
+              checkpoint = {
+                question: cp.question.trim(),
+                hint: typeof cp.hint === 'string' ? cp.hint.trim() : '',
+                expectedIdea:
+                  typeof cp.expectedIdea === 'string' ? cp.expectedIdea.trim() : '',
+              }
+            }
+          }
+          return {
+            title: step.title.trim(),
+            markdown: step.markdown.trim(),
+            checkpoint,
+          }
+        })
     : undefined
 
   const visualChallenge =
     typeof record.visualChallenge === 'string' && record.visualChallenge.trim()
       ? record.visualChallenge.trim()
       : undefined
+
+  const VALID_SOURCE_KINDS = new Set(['text', 'pdf', 'image', 'atelier'])
+  const sourceDocuments: SourceDocumentMeta[] | undefined = Array.isArray(
+    record.sourceDocuments,
+  )
+    ? record.sourceDocuments
+        .filter(
+          (doc): doc is Record<string, unknown> =>
+            Boolean(doc) &&
+            typeof doc === 'object' &&
+            typeof (doc as Record<string, unknown>).id === 'string' &&
+            typeof (doc as Record<string, unknown>).name === 'string' &&
+            VALID_SOURCE_KINDS.has(
+              String((doc as Record<string, unknown>).kind),
+            ),
+        )
+        .map((doc) => ({
+          id: String(doc.id).trim(),
+          name: String(doc.name).trim(),
+          kind: doc.kind as SourceDocumentMeta['kind'],
+          pageRange:
+            typeof doc.pageRange === 'string' && doc.pageRange.trim()
+              ? doc.pageRange.trim()
+              : undefined,
+          mode:
+            doc.mode === 'text-eco' || doc.mode === 'vision'
+              ? doc.mode
+              : undefined,
+        }))
+    : undefined
+
+  const sourceDigest =
+    typeof record.sourceDigest === 'string' && record.sourceDigest.trim()
+      ? record.sourceDigest.trim()
+      : undefined
+
+  const VALID_ATTEMPT_STATUS = new Set(['none', 'partial', 'correct', 'to_fix'])
+  const professorQuestions: ProfessorQuestionItem[] | undefined = Array.isArray(
+    record.professorQuestions,
+  )
+    ? record.professorQuestions
+        .filter(
+          (q): q is Record<string, unknown> =>
+            Boolean(q) &&
+            typeof q === 'object' &&
+            typeof (q as Record<string, unknown>).originalQuestion === 'string' &&
+            ((q as Record<string, unknown>).originalQuestion as string).trim().length >
+              0,
+        )
+        .map((q, idx) => {
+          const rawSteps = Array.isArray(q.intermediateSteps)
+            ? q.intermediateSteps
+            : []
+          const intermediateSteps: ProfessorIntermediateStep[] = rawSteps
+            .filter(
+              (st): st is Record<string, unknown> =>
+                Boolean(st) &&
+                typeof st === 'object' &&
+                typeof (st as Record<string, unknown>).question === 'string' &&
+                ((st as Record<string, unknown>).question as string).trim().length >
+                  0,
+            )
+            .map((st) => ({
+              question: String(st.question).trim(),
+              hint: typeof st.hint === 'string' ? st.hint.trim() : '',
+              keyIdea: typeof st.keyIdea === 'string' ? st.keyIdea.trim() : '',
+            }))
+
+          return {
+            id:
+              typeof q.id === 'string' && q.id.trim()
+                ? q.id.trim()
+                : `pq-${idx + 1}`,
+            originalQuestion: String(q.originalQuestion).trim(),
+            userAttemptStatus:
+              typeof q.userAttemptStatus === 'string' &&
+              VALID_ATTEMPT_STATUS.has(q.userAttemptStatus)
+                ? (q.userAttemptStatus as ProfessorQuestionItem['userAttemptStatus'])
+                : undefined,
+            intermediateSteps,
+          }
+        })
+    : undefined
 
   let cognitiveJourney: CognitiveJourney | undefined
   if (record.cognitiveJourney && typeof record.cognitiveJourney === 'object') {
@@ -355,6 +458,13 @@ function normalizeLibraryItem(raw: unknown): SavedLibraryItem | null {
     modelingSteps:
       modelingSteps && modelingSteps.length > 0 ? modelingSteps : undefined,
     visualChallenge,
+    sourceDocuments:
+      sourceDocuments && sourceDocuments.length > 0 ? sourceDocuments : undefined,
+    sourceDigest,
+    professorQuestions:
+      professorQuestions && professorQuestions.length > 0
+        ? professorQuestions
+        : undefined,
     cognitiveJourney,
     personalNotes:
       typeof record.personalNotes === 'string' ? record.personalNotes : undefined,

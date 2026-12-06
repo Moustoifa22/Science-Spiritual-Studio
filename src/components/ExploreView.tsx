@@ -43,14 +43,17 @@ import type {
 } from '../engine/sessionTypes'
 import {
   callGeminiChat,
+  evaluateCheckpointAnswer,
   evaluatePretestIntuition,
   generateExplorationSession,
 } from '../services/geminiService'
+import type { CourseSourcePayload } from '../services/courseSourceService'
 import {
   isSessionSaved,
   saveSessionToLibrary,
 } from '../services/libraryService'
 import { CognitiveProgressBar } from './CognitiveProgressBar'
+import { CourseSourcePicker } from './CourseSourcePicker'
 import { MathMarkdown } from './MathMarkdown'
 
 export interface ExploreViewProps {
@@ -58,7 +61,10 @@ export interface ExploreViewProps {
   onSessionChange: (session: ExplorationSession | null) => void
   hasApiKey: boolean
   onOpenSettings: () => void
-  onOpenInAtelier: (session: ExplorationSession) => void
+  onOpenInAtelier: (
+    session: ExplorationSession,
+    options?: { blankSheet?: boolean; focusQuestion?: string },
+  ) => void
   onLibraryChanged?: () => void
 }
 
@@ -82,7 +88,7 @@ function buildSessionChatSystemInstruction(session: ExplorationSession): string 
 
 Contexte de la session d'exploration en cours :
 - Titre : ${session.title}
-- Synthèse scientifique présentée à l'utilisateur :
+${session.sourceDigest ? `- Digest exact du cours fourni (notations & données) :\n${session.sourceDigest}\n` : ''}- Synthèse scientifique présentée à l'utilisateur :
 ${session.phenomenonMarkdown}
 
 - Contemplation présentée :
@@ -105,10 +111,23 @@ export function ExploreView({
 }: ExploreViewProps) {
   const { openFeynmanChallenge } = useLiveMentor()
   const [customPrompt, setCustomPrompt] = useState('')
+  const [courseSources, setCourseSources] = useState<CourseSourcePayload[]>([])
   const [selectedDomain, setSelectedDomain] = useState<ScienceDomainId | 'all'>('all')
   const [isGenerating, setIsGenerating] = useState(false)
   const [generatingLabel, setGeneratingLabel] = useState<string | null>(null)
   const [generationError, setGenerationError] = useState<string | null>(null)
+
+  // Sprint 15 — Checkpoints intermédiaires (0 token + vérif IA lite optionnelle)
+  const [cpDrafts, setCpDrafts] = useState<Record<number, string>>({})
+  const [cpShowHint, setCpShowHint] = useState<Record<number, boolean>>({})
+  const [cpShowIdea, setCpShowIdea] = useState<Record<number, boolean>>({})
+  const [cpAiFeedback, setCpAiFeedback] = useState<Record<number, string>>({})
+  const [cpCheckingIdx, setCpCheckingIdx] = useState<number | null>(null)
+
+  // Sprint 15 — Questions du prof & étapes intermédiaires (0 token)
+  const [pqRevealedSteps, setPqRevealedSteps] = useState<Record<string, number>>({})
+  const [pqShowHintKey, setPqShowHintKey] = useState<Record<string, boolean>>({})
+  const [pqShowIdeaKey, setPqShowIdeaKey] = useState<Record<string, boolean>>({})
 
   // Session UI toggles
   const [showHint, setShowHint] = useState(false)
@@ -138,6 +157,14 @@ export function ExploreView({
     setChatError(null)
     setPretestError(null)
     setShowPretestHints(false)
+    setCpDrafts({})
+    setCpShowHint({})
+    setCpShowIdea({})
+    setCpAiFeedback({})
+    setCpCheckingIdx(null)
+    setPqRevealedSteps({})
+    setPqShowHintKey({})
+    setPqShowIdeaKey({})
     if (activeSession) {
       const alreadySaved = isSessionSaved(activeSession.id)
       setIsSaved(alreadySaved)
@@ -320,6 +347,7 @@ export function ExploreView({
     topicPrompt: string,
     domain: ScienceDomainId | 'libre',
     displayLabel: string,
+    sources: CourseSourcePayload[] = [],
   ) => {
     setGenerationError(null)
     setIsGenerating(true)
@@ -328,6 +356,7 @@ export function ExploreView({
       const result = await generateExplorationSession({
         topicPrompt,
         domain,
+        sources,
       })
 
       if (!result.ok || !result.session) {
@@ -337,6 +366,7 @@ export function ExploreView({
 
       onSessionChange(result.session)
       setCustomPrompt('')
+      setCourseSources([])
     } finally {
       setIsGenerating(false)
       setGeneratingLabel(null)
@@ -346,10 +376,42 @@ export function ExploreView({
   const handleCustomSubmit = (event: React.FormEvent) => {
     event.preventDefault()
     const trimmed = customPrompt.trim()
-    if (!trimmed || isGenerating) return
+    if ((!trimmed && courseSources.length === 0) || isGenerating) return
     const domain: ScienceDomainId | 'libre' =
       selectedDomain === 'all' ? 'libre' : selectedDomain
-    void launchExploration(trimmed, domain, trimmed)
+    const label =
+      trimmed ||
+      `Analyse du cours (${courseSources.map((s) => s.name).join(', ')})`
+    void launchExploration(trimmed, domain, label, courseSources)
+  }
+
+  const handleCheckCheckpointAi = async (
+    idx: number,
+    question: string,
+    expectedIdea: string,
+  ) => {
+    if (!activeSession || cpCheckingIdx !== null) return
+    const userAnswer = (cpDrafts[idx] ?? '').trim()
+    if (!userAnswer) return
+    setCpCheckingIdx(idx)
+    try {
+      const res = await evaluateCheckpointAnswer({
+        conceptTitle: activeSession.title,
+        question,
+        expectedIdea,
+        userAnswer,
+      })
+      if (res.ok && res.text) {
+        setCpAiFeedback((prev) => ({ ...prev, [idx]: res.text ?? '' }))
+      } else {
+        setCpAiFeedback((prev) => ({
+          ...prev,
+          [idx]: res.error || 'Impossible de vérifier pour le moment.',
+        }))
+      }
+    } finally {
+      setCpCheckingIdx(null)
+    }
   }
 
   const handleTopicClick = (topic: ScienceTopic) => {
@@ -719,6 +781,113 @@ export function ExploreView({
                         </h3>
                       </div>
                       <MathMarkdown content={block.markdown} />
+
+                      {/* Micro-question intermédiaire (Auto-correction 0 token + Vérif IA lite optionnelle) */}
+                      {block.checkpoint && (
+                        <div className="mt-4 space-y-2.5 rounded-xl border border-emerald-400/20 bg-[#131A26] p-3.5">
+                          <p className="text-[11px] font-semibold tracking-wide text-emerald-300 uppercase">
+                            Question intermédiaire · Auto-vérification
+                          </p>
+                          <MathMarkdown
+                            content={block.checkpoint.question}
+                            className="text-xs text-slate-100"
+                          />
+                          <div className="flex flex-col gap-2 sm:flex-row">
+                            <input
+                              type="text"
+                              value={cpDrafts[idx] ?? ''}
+                              onChange={(e) =>
+                                setCpDrafts((prev) => ({
+                                  ...prev,
+                                  [idx]: e.target.value,
+                                }))
+                              }
+                              placeholder="Ta réponse rapide (optionnel)…"
+                              className="flex-1 rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/50 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {block.checkpoint.hint && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCpShowHint((prev) => ({
+                                      ...prev,
+                                      [idx]: !prev[idx],
+                                    }))
+                                  }
+                                  className="rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-[11px] text-amber-200 hover:border-amber-400/35"
+                                >
+                                  Indice (0 token)
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCpShowIdea((prev) => ({
+                                    ...prev,
+                                    [idx]: !prev[idx],
+                                  }))
+                                }
+                                className="rounded-lg border border-emerald-400/30 bg-emerald-500/12 px-2.5 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20"
+                              >
+                                Révéler l&apos;idée clé (0 token)
+                              </button>
+                              <button
+                                type="button"
+                                disabled={
+                                  cpCheckingIdx === idx ||
+                                  !(cpDrafts[idx] ?? '').trim()
+                                }
+                                onClick={() =>
+                                  void handleCheckCheckpointAi(
+                                    idx,
+                                    block.checkpoint!.question,
+                                    block.checkpoint!.expectedIdea,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-45"
+                              >
+                                {cpCheckingIdx === idx ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-3 w-3" />
+                                )}
+                                Vérifier IA
+                              </button>
+                            </div>
+                          </div>
+
+                          {cpShowHint[idx] && block.checkpoint.hint && (
+                            <div className="rounded-lg border border-amber-400/25 bg-amber-400/8 p-2.5 text-xs text-amber-100">
+                              <strong className="text-amber-300">Indice : </strong>
+                              <MathMarkdown
+                                content={block.checkpoint.hint}
+                                className="inline text-xs"
+                              />
+                            </div>
+                          )}
+
+                          {cpShowIdea[idx] && (
+                            <div className="rounded-lg border border-emerald-400/25 bg-emerald-500/8 p-2.5 text-xs text-emerald-100">
+                              <strong className="text-emerald-300">Idée clé : </strong>
+                              <MathMarkdown
+                                content={block.checkpoint.expectedIdea}
+                                className="inline text-xs"
+                              />
+                            </div>
+                          )}
+
+                          {cpAiFeedback[idx] && (
+                            <div className="rounded-lg border border-sky-400/25 bg-sky-500/8 p-2.5 text-xs text-sky-100">
+                              <strong className="text-sky-300">Retour IA lite : </strong>
+                              <MathMarkdown
+                                content={cpAiFeedback[idx]}
+                                className="mt-1 text-xs"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
 
@@ -766,6 +935,174 @@ export function ExploreView({
 
               <MathMarkdown content={activeSession.contemplationMarkdown} />
             </section>
+
+            {/* Carte 3b — Questions du cours & Étapes intermédiaires (si issues d'un cours fourni) */}
+            {activeSession.professorQuestions &&
+              activeSession.professorQuestions.length > 0 && (
+                <section className="rounded-2xl border border-sky-400/25 bg-[#131A26] p-5 sm:p-6 md:p-7">
+                  <div className="mb-4 flex items-center gap-2.5 border-b border-white/10 pb-3.5">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-sky-400/25 bg-sky-500/12 text-sky-300">
+                      <BookMarked className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-medium tracking-wider text-sky-300 uppercase">
+                        Support de cours · Étapes guidées (0 token)
+                      </p>
+                      <h2 className="text-base font-semibold text-slate-100">
+                        Questions du cours &amp; Étapes intermédiaires
+                      </h2>
+                    </div>
+                  </div>
+
+                  <div className="space-y-4">
+                    {activeSession.professorQuestions.map((pq, pqIdx) => {
+                      const revealedCount = pqRevealedSteps[pq.id] ?? 1
+                      const statusMeta =
+                        pq.userAttemptStatus === 'correct'
+                          ? {
+                              label: 'Déjà juste ✓',
+                              cls: 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300',
+                            }
+                          : pq.userAttemptStatus === 'partial'
+                            ? {
+                                label: 'Déjà entamé',
+                                cls: 'border-sky-400/35 bg-sky-500/15 text-sky-200',
+                              }
+                            : pq.userAttemptStatus === 'to_fix'
+                              ? {
+                                  label: 'À corriger',
+                                  cls: 'border-rose-400/35 bg-rose-500/15 text-rose-200',
+                                }
+                              : {
+                                  label: 'À travailler',
+                                  cls: 'border-amber-400/30 bg-amber-400/10 text-amber-200',
+                                }
+
+                      return (
+                        <div
+                          key={pq.id}
+                          className="space-y-3 rounded-xl border border-white/10 bg-[#0B0F17]/70 p-4"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <span className="text-[11px] font-semibold text-slate-400 uppercase">
+                                Question {pqIdx + 1}
+                              </span>
+                              <MathMarkdown
+                                content={pq.originalQuestion}
+                                className="mt-1 text-sm font-medium text-slate-100"
+                              />
+                            </div>
+                            <span
+                              className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${statusMeta.cls}`}
+                            >
+                              {statusMeta.label}
+                            </span>
+                          </div>
+
+                          {pq.intermediateSteps.length > 0 && (
+                            <div className="space-y-2 border-l-2 border-sky-400/30 pl-3">
+                              {pq.intermediateSteps
+                                .slice(0, revealedCount)
+                                .map((st, stIdx) => {
+                                  const key = `${pq.id}-${stIdx}`
+                                  return (
+                                    <div
+                                      key={key}
+                                      className="space-y-2 rounded-lg border border-white/8 bg-[#131A26] p-3"
+                                    >
+                                      <p className="text-[11px] font-semibold text-sky-300">
+                                        Étape intermédiaire {stIdx + 1} /{' '}
+                                        {pq.intermediateSteps.length}
+                                      </p>
+                                      <MathMarkdown
+                                        content={st.question}
+                                        className="text-xs text-slate-200"
+                                      />
+                                      <div className="flex flex-wrap gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setPqShowHintKey((prev) => ({
+                                              ...prev,
+                                              [key]: !prev[key],
+                                            }))
+                                          }
+                                          className="rounded-lg border border-white/10 bg-[#0B0F17] px-2 py-1 text-[11px] text-amber-200 hover:border-amber-400/35"
+                                        >
+                                          Indice (0 token)
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setPqShowIdeaKey((prev) => ({
+                                              ...prev,
+                                              [key]: !prev[key],
+                                            }))
+                                          }
+                                          className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/20"
+                                        >
+                                          Idée clé (0 token)
+                                        </button>
+                                      </div>
+                                      {pqShowHintKey[key] && (
+                                        <div className="rounded-lg border border-amber-400/20 bg-amber-400/8 p-2 text-xs text-amber-100">
+                                          <MathMarkdown
+                                            content={st.hint}
+                                            className="text-xs"
+                                          />
+                                        </div>
+                                      )}
+                                      {pqShowIdeaKey[key] && (
+                                        <div className="rounded-lg border border-emerald-400/20 bg-emerald-500/8 p-2 text-xs text-emerald-100">
+                                          <MathMarkdown
+                                            content={st.keyIdea}
+                                            className="text-xs"
+                                          />
+                                        </div>
+                                      )}
+                                    </div>
+                                  )
+                                })}
+
+                              {revealedCount < pq.intermediateSteps.length && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPqRevealedSteps((prev) => ({
+                                      ...prev,
+                                      [pq.id]: (prev[pq.id] ?? 1) + 1,
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-sky-300 hover:text-sky-200"
+                                >
+                                  Étape suivante
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex justify-end pt-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenInAtelier(activeSession, {
+                                  focusQuestion: pq.originalQuestion,
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                            >
+                              <PenTool className="h-3.5 w-3.5" />
+                              Travailler cette question dans l&apos;Atelier →
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </section>
+              )}
 
             {/* Carte 4 — Défi de Démonstration */}
             <section className="rounded-2xl border border-amber-400/20 bg-[#131A26] p-5 sm:p-6 md:p-7">
@@ -1044,18 +1381,30 @@ export function ExploreView({
             value={customPrompt}
             onChange={(e) => setCustomPrompt(e.target.value)}
             disabled={isGenerating}
-            placeholder="Pose une question sur l'univers, une loi physique ou un phénomène à démontrer…"
+            placeholder="Pose une question sur l'univers, une loi physique, ou laisse vide si tu joins ton cours ci-dessous…"
             className="w-full resize-none rounded-xl border border-white/10 bg-[#0B0F17] px-4 py-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400/60 focus:ring-2 focus:ring-emerald-500/20 focus:outline-none disabled:opacity-60"
+          />
+
+          {/* Bloc Éco-Tokens : Démarrer à partir de mon cours (Texte, PDF, Photo, Atelier) */}
+          <CourseSourcePicker
+            sources={courseSources}
+            userPrompt={customPrompt}
+            disabled={isGenerating}
+            onChange={setCourseSources}
           />
 
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="submit"
-              disabled={isGenerating || !customPrompt.trim()}
+              disabled={
+                isGenerating || (!customPrompt.trim() && courseSources.length === 0)
+              }
               className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-emerald-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Sparkles className="h-4 w-4" />
-              Explorer avec le Mentor
+              {courseSources.length > 0
+                ? 'Analyser mon cours & lancer le parcours'
+                : 'Explorer avec le Mentor'}
             </button>
 
             <button
