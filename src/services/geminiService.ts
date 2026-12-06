@@ -58,11 +58,14 @@ export interface GenerateSessionResult {
   error?: string
 }
 
+export type VisionActionMode = 'full' | 'verify' | 'explain' | 'latex'
+
 export interface AnalyzeDemonstrationParams {
   imageBase64: string
   mimeType: string
   challengeContext?: string
   userNote?: string
+  actionMode?: VisionActionMode
 }
 
 const VISION_CORRECTION_SYSTEM_PROMPT = `Tu es le Mentor de Tafakkur Lab spécialisé dans la lecture et la correction bienveillante de démonstrations manuscrites (équations mathématiques, physique, thermodynamique, circuits électriques, schémas de mécanique des fluides, calculs d'ingénierie).
@@ -84,6 +87,19 @@ Pointe précisément la première erreur rencontrée (signe, facteur $\\sqrt{3}$
 
 ### 4. Prochaine piste
 Donne une piste socratique courte pour permettre à l'utilisateur d'avancer par lui-même sans dévoiler toute la fin.`
+
+const LASSO_VERIFY_SYSTEM_PROMPT = `Tu es le Mentor de Tafakkur Lab. L'utilisateur a entouré au Lasso une partie précise de sa feuille (un calcul, une équation ou une étape).
+Réponds en français de façon concise et rigoureuse avec du LaTeX ($...$ / $$...$$) :
+1. **Ce que je lis** : transcris brièvement l'expression entourée.
+2. **Vérification** : indique clairement si c'est juste ou s'il y a une erreur (signe, facteur, dérivée, unité, hypothèse) et donne la correction exacte.`
+
+const LASSO_EXPLAIN_SYSTEM_PROMPT = `Tu es le Mentor de Tafakkur Lab. L'utilisateur a entouré au Lasso une étape ou un schéma qu'il souhaite comprendre.
+Réponds en français de façon pédagogique, claire et concise avec du LaTeX ($...$ / $$...$$) :
+- Explique le sens physique ou mathématique de cette étape et le passage d'une ligne à l'autre.`
+
+const LASSO_LATEX_SYSTEM_PROMPT = `Tu es un assistant de transcription mathématique et scientifique de haute précision.
+Transcris fidèlement les équations ou expressions manuscrites présentes dans l'image en LaTeX propre.
+Réponds d'abord par un bloc de code \`\`\`latex ... \`\`\` contenant uniquement le code LaTeX prêt à copier, puis affiche en dessous le rendu formaté entre \`$$...$$\` pour vérification.`
 
 interface GeminiApiErrorBody {
   error?: {
@@ -522,13 +538,32 @@ export async function analyzeDemonstration(
 
   const promptParts: string[] = []
 
-  if (params.challengeContext?.trim()) {
+  const mode = params.actionMode ?? 'full'
+
+  if (mode === 'full') {
+    if (params.challengeContext?.trim()) {
+      promptParts.push(
+        `Contexte du défi en cours :\n${params.challengeContext.trim()}`,
+      )
+    } else {
+      promptParts.push(
+        'Mode libre : analyse cette démonstration, ce calcul ou ce schéma scientifique manuscrit.',
+      )
+    }
+  } else if (mode === 'verify') {
     promptParts.push(
-      `Contexte du défi en cours :\n${params.challengeContext.trim()}`,
+      'Vérifie uniquement ce calcul ou cette étape entourée au Lasso.',
     )
-  } else {
+    if (params.challengeContext?.trim()) {
+      promptParts.push(`Contexte du défi :\n${params.challengeContext.trim()}`)
+    }
+  } else if (mode === 'explain') {
     promptParts.push(
-      'Mode libre : analyse cette démonstration, ce calcul ou ce schéma scientifique manuscrit.',
+      'Explique clairement étape par étape ce qui est écrit dans cette sélection.',
+    )
+  } else if (mode === 'latex') {
+    promptParts.push(
+      'Convertis fidèlement ces équations manuscrites en code LaTeX propre.',
     )
   }
 
@@ -536,13 +571,24 @@ export async function analyzeDemonstration(
     promptParts.push(`Précision de l'utilisateur : ${params.userNote.trim()}`)
   }
 
-  promptParts.push(
-    'Examine attentivement la feuille jointe et réponds en suivant exactement les 4 sections demandées.',
-  )
+  if (mode === 'full') {
+    promptParts.push(
+      'Examine attentivement la feuille jointe et réponds en suivant exactement les 4 sections demandées.',
+    )
+  }
+
+  const systemInstruction =
+    mode === 'verify'
+      ? LASSO_VERIFY_SYSTEM_PROMPT
+      : mode === 'explain'
+        ? LASSO_EXPLAIN_SYSTEM_PROMPT
+        : mode === 'latex'
+          ? LASSO_LATEX_SYSTEM_PROMPT
+          : VISION_CORRECTION_SYSTEM_PROMPT
 
   return callGemini({
     prompt: promptParts.join('\n\n'),
-    systemInstruction: VISION_CORRECTION_SYSTEM_PROMPT,
+    systemInstruction,
     imageBase64: params.imageBase64,
     mimeType: params.mimeType || 'image/png',
     maxOutputTokens: 2048,

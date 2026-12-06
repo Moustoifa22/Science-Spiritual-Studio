@@ -2,19 +2,29 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlignJustify,
+  ArrowUpRight,
+  Axis3d,
   BookMarked,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Circle,
+  Copy,
   Eraser,
   FolderOpen,
   FolderPlus,
   Grid2x2,
   Grid3x3,
+  Highlighter,
   ImagePlus,
+  Lasso,
   Loader2,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  Minus,
   Pen,
   Pencil,
   PenTool,
@@ -22,6 +32,7 @@ import {
   Redo2,
   RotateCcw,
   Settings,
+  Shapes,
   Shield,
   Sparkles,
   Square,
@@ -43,12 +54,18 @@ import {
   type AtelierNotebook,
   type AtelierPage,
   type PageBackground,
+  type ShapeKind,
   type VectorStroke,
 } from '../services/atelierDb'
-import { analyzeDemonstration, getApiKey } from '../services/geminiService'
+import {
+  analyzeDemonstration,
+  getApiKey,
+  type VisionActionMode,
+} from '../services/geminiService'
 import { MathMarkdown } from './MathMarkdown'
 import {
   WhiteboardCanvas,
+  type LassoAiAction,
   type WhiteboardBackground,
   type WhiteboardCanvasHandle,
   type WhiteboardHistoryState,
@@ -57,6 +74,8 @@ import {
 
 export interface AtelierViewProps {
   activeSession: ExplorationSession | null
+  isFullscreen: boolean
+  onToggleFullscreen: (next?: boolean) => void
   onGoToSettings: () => void
 }
 
@@ -73,7 +92,8 @@ interface AnalysisFeedback {
   timestamp: string
   markdown: string
   modelUsed?: string
-  source: 'tableau' | 'photo'
+  source: 'tableau' | 'photo' | 'lasso'
+  actionMode: VisionActionMode
 }
 
 const PEN_COLORS = [
@@ -83,11 +103,30 @@ const PEN_COLORS = [
   { id: 'cyan', label: 'Cyan', value: '#38BDF8' },
 ] as const
 
+const HIGHLIGHTER_COLORS = [
+  { id: 'hl-yellow', label: 'Surligneur Jaune', value: '#FACC15' },
+  { id: 'hl-green', label: 'Surligneur Vert', value: '#4ADE80' },
+  { id: 'hl-blue', label: 'Surligneur Bleu', value: '#38BDF8' },
+  { id: 'hl-pink', label: 'Surligneur Rose', value: '#F472B6' },
+] as const
+
 const PEN_SIZES = [
   { id: 'thin', label: 'Fin', value: 3, dotClass: 'h-1.5 w-1.5' },
   { id: 'medium', label: 'Moyen', value: 6, dotClass: 'h-2.5 w-2.5' },
   { id: 'thick', label: 'Épais', value: 11, dotClass: 'h-3.5 w-3.5' },
 ] as const
+
+const SHAPE_OPTIONS: Array<{
+  id: ShapeKind
+  label: string
+  icon: typeof Minus
+}> = [
+  { id: 'line', label: 'Ligne', icon: Minus },
+  { id: 'arrow', label: 'Flèche', icon: ArrowUpRight },
+  { id: 'rect', label: 'Rectangle', icon: Square },
+  { id: 'circle', label: 'Cercle', icon: Circle },
+  { id: 'axes', label: 'Repère (O,x,y)', icon: Axis3d },
+]
 
 const BACKGROUNDS: Array<{
   id: WhiteboardBackground
@@ -100,8 +139,29 @@ const BACKGROUNDS: Array<{
   { id: 'blank', label: 'Uni', icon: Square },
 ]
 
+const ACTION_BADGE_LABELS: Record<VisionActionMode, string> = {
+  full: 'Analyse complète',
+  verify: 'Lasso · Vérification',
+  explain: 'Lasso · Explication',
+  latex: 'Lasso · LaTeX',
+}
+
+function extractLatexForCopy(markdown: string): string {
+  const codeMatch = markdown.match(/```(?:latex|tex)?\s*([\s\S]*?)```/i)
+  if (codeMatch?.[1]) {
+    return codeMatch[1].trim()
+  }
+  const blockMath = markdown.match(/\$\$([\s\S]*?)\$\$/)
+  if (blockMath?.[1]) {
+    return blockMath[1].trim()
+  }
+  return markdown.trim()
+}
+
 export function AtelierView({
   activeSession,
+  isFullscreen,
+  onToggleFullscreen,
   onGoToSettings,
 }: AtelierViewProps) {
   const whiteboardRef = useRef<WhiteboardCanvasHandle | null>(null)
@@ -113,6 +173,11 @@ export function AtelierView({
   )
   const [isFreeMode, setIsFreeMode] = useState<boolean>(() => !activeSession)
   const [userNote, setUserNote] = useState('')
+
+  // Fullscreen floating UI states
+  const [isFloatingToolbarCollapsed, setIsFloatingToolbarCollapsed] = useState(false)
+  const [isMentorDrawerOpen, setIsMentorDrawerOpen] = useState(false)
+  const [isShapeMenuOpen, setIsShapeMenuOpen] = useState(false)
 
   // Dexie Notebooks & Multi-page state
   const [dbReady, setDbReady] = useState(false)
@@ -144,8 +209,12 @@ export function AtelierView({
 
   // Whiteboard tool state
   const [tool, setTool] = useState<WhiteboardTool>('pen')
-  const [color, setColor] = useState<string>(PEN_COLORS[0].value)
+  const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].value)
+  const [highlighterColor, setHighlighterColor] = useState<string>(
+    HIGHLIGHTER_COLORS[0].value,
+  )
   const [size, setSize] = useState<number>(PEN_SIZES[1].value)
+  const [shapeType, setShapeType] = useState<ShapeKind>('line')
   const [background, setBackground] = useState<WhiteboardBackground>('dots')
   const [penOnly, setPenOnly] = useState(false)
   const [historyState, setHistoryState] = useState<WhiteboardHistoryState>({
@@ -161,14 +230,61 @@ export function AtelierView({
   const [isAnalyzing, setIsAnalyzing] = useState(false)
   const [analysisError, setAnalysisError] = useState<string | null>(null)
   const [feedbacks, setFeedbacks] = useState<AnalysisFeedback[]>([])
+  const [copiedFeedbackId, setCopiedFeedbackId] = useState<string | null>(null)
 
   const hasApiKey = Boolean(getApiKey())
   const usingChallenge = Boolean(activeSession) && !isFreeMode
+  const activeColor = tool === 'highlighter' ? highlighterColor : penColor
 
   const activeNotebook =
     notebooks.find((nb) => nb.id === activeNotebookId) ?? null
   const activePageIndex = pages.findIndex((pg) => pg.id === activePageId)
   const activePage = activePageIndex >= 0 ? pages[activePageIndex] : null
+
+  const toggleFullscreenWithBrowser = useCallback(
+    (forceNext?: boolean) => {
+      const next = forceNext !== undefined ? forceNext : !isFullscreen
+      onToggleFullscreen(next)
+      setIsShapeMenuOpen(false)
+      try {
+        if (next && !document.fullscreenElement) {
+          void document.documentElement.requestFullscreen?.()
+        } else if (!next && document.fullscreenElement) {
+          void document.exitFullscreen?.()
+        }
+      } catch {
+        // Silent ignore on browsers where Fullscreen API is unavailable (e.g. iOS Safari)
+      }
+    },
+    [isFullscreen, onToggleFullscreen],
+  )
+
+  // Keyboard shortcut: 'F' toggles fullscreen, 'Escape' exits
+  useEffect(() => {
+    const isEditable = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false
+      const tag = target.tagName
+      return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isEditable(event.target)) return
+      if (
+        (event.key === 'f' || event.key === 'F') &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey
+      ) {
+        event.preventDefault()
+        toggleFullscreenWithBrowser()
+      } else if (event.key === 'Escape' && isFullscreen) {
+        toggleFullscreenWithBrowser(false)
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [isFullscreen, toggleFullscreenWithBrowser])
 
   // Flush any pending debounced IndexedDB save immediately
   const flushPendingSave = useCallback(async () => {
@@ -191,7 +307,6 @@ export function AtelierView({
     ) => {
       if (!pageId) return
 
-      // Update local pages state immediately so switching pages has fresh data
       setPages((prev) =>
         prev.map((pg) =>
           pg.id === pageId ? { ...pg, ...patch, updatedAt: Date.now() } : pg,
@@ -205,7 +320,6 @@ export function AtelierView({
           patch: { ...existingPending.patch, ...patch },
         }
       } else {
-        // Flush previous page if switching rapidly
         if (existingPending) {
           void updatePageContent(existingPending.pageId, existingPending.patch)
         }
@@ -232,17 +346,19 @@ export function AtelierView({
   // Initialize IndexedDB on mount
   useEffect(() => {
     let cancelled = false
-    void initAtelierDb().then(({ notebooks: loadedNbs, activeNotebook: firstNb, pages: loadedPages }) => {
-      if (cancelled) return
-      setNotebooks(loadedNbs)
-      setActiveNotebookId(firstNb.id)
-      setPages(loadedPages)
-      if (loadedPages[0]) {
-        setActivePageId(loadedPages[0].id)
-        setBackground(loadedPages[0].background)
-      }
-      setDbReady(true)
-    })
+    void initAtelierDb().then(
+      ({ notebooks: loadedNbs, activeNotebook: firstNb, pages: loadedPages }) => {
+        if (cancelled) return
+        setNotebooks(loadedNbs)
+        setActiveNotebookId(firstNb.id)
+        setPages(loadedPages)
+        if (loadedPages[0]) {
+          setActivePageId(loadedPages[0].id)
+          setBackground(loadedPages[0].background)
+        }
+        setDbReady(true)
+      },
+    )
 
     return () => {
       cancelled = true
@@ -258,7 +374,6 @@ export function AtelierView({
     }
   }, [activeSession?.id])
 
-  // Reset delete confirmation when page changes
   useEffect(() => {
     setConfirmDeletePage(false)
   }, [activePageId])
@@ -384,8 +499,14 @@ export function AtelierView({
   }
 
   const handleSelectColor = (nextColor: string) => {
-    setColor(nextColor)
-    setTool('pen')
+    if (tool === 'highlighter') {
+      setHighlighterColor(nextColor)
+    } else {
+      setPenColor(nextColor)
+      if (tool !== 'shape') {
+        setTool('pen')
+      }
+    }
   }
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -420,7 +541,12 @@ export function AtelierView({
     reader.readAsDataURL(file)
   }
 
-  const handleAnalyze = async () => {
+  const runVisionAnalysis = async (options: {
+    imageBase64: string
+    mimeType: string
+    source: 'tableau' | 'photo' | 'lasso'
+    actionMode: VisionActionMode
+  }) => {
     if (isAnalyzing) return
     setAnalysisError(null)
 
@@ -428,27 +554,7 @@ export function AtelierView({
       setAnalysisError(
         'Aucune clé API Gemini configurée. Rendez-vous dans Paramètres pour activer l’analyse Vision.',
       )
-      return
-    }
-
-    let imageBase64: string | null = null
-    let mimeType = 'image/png'
-    let source: 'tableau' | 'photo' = 'tableau'
-
-    if (importedImage) {
-      imageBase64 = importedImage.base64
-      mimeType = importedImage.mimeType
-      source = 'photo'
-    } else {
-      imageBase64 = whiteboardRef.current?.exportPngBase64() ?? null
-      mimeType = 'image/png'
-      source = 'tableau'
-    }
-
-    if (!imageBase64) {
-      setAnalysisError(
-        'Le tableau est vide. Écrivez une équation ou un schéma, ou importez une photo de votre brouillon.',
-      )
+      if (isFullscreen) setIsMentorDrawerOpen(true)
       return
     }
 
@@ -457,13 +563,18 @@ export function AtelierView({
         ? `Sujet : ${activeSession.title}\nDéfi : ${activeSession.challenge.title}\nÉnoncé :\n${activeSession.challenge.statementMarkdown}`
         : undefined
 
+    if (isFullscreen) {
+      setIsMentorDrawerOpen(true)
+    }
+
     setIsAnalyzing(true)
     try {
       const result = await analyzeDemonstration({
-        imageBase64,
-        mimeType,
+        imageBase64: options.imageBase64,
+        mimeType: options.mimeType,
         challengeContext,
         userNote: userNote.trim() || undefined,
+        actionMode: options.actionMode,
       })
 
       if (!result.ok || !result.text) {
@@ -484,7 +595,8 @@ export function AtelierView({
           timestamp,
           markdown: result.text!,
           modelUsed: result.modelUsed,
-          source,
+          source: options.source,
+          actionMode: options.actionMode,
         },
         ...prev,
       ])
@@ -493,6 +605,642 @@ export function AtelierView({
     }
   }
 
+  const handleAnalyzeFull = async () => {
+    let imageBase64: string | null = null
+    let mimeType = 'image/png'
+    let source: 'tableau' | 'photo' = 'tableau'
+
+    if (importedImage) {
+      imageBase64 = importedImage.base64
+      mimeType = importedImage.mimeType
+      source = 'photo'
+    } else {
+      imageBase64 = whiteboardRef.current?.exportPngBase64() ?? null
+      mimeType = 'image/png'
+      source = 'tableau'
+    }
+
+    if (!imageBase64) {
+      setAnalysisError(
+        'Le tableau est vide. Écrivez une équation ou un schéma, ou importez une photo de votre brouillon.',
+      )
+      if (isFullscreen) setIsMentorDrawerOpen(true)
+      return
+    }
+
+    await runVisionAnalysis({
+      imageBase64,
+      mimeType,
+      source,
+      actionMode: 'full',
+    })
+  }
+
+  const handleLassoAiAction = useCallback(
+    async (action: LassoAiAction, selectedIds: string[]) => {
+      const imageBase64 =
+        whiteboardRef.current?.exportSelectionPngBase64(selectedIds) ?? null
+      if (!imageBase64) {
+        setAnalysisError('Impossible d’exporter la sélection.')
+        if (isFullscreen) setIsMentorDrawerOpen(true)
+        return
+      }
+      await runVisionAnalysis({
+        imageBase64,
+        mimeType: 'image/png',
+        source: 'lasso',
+        actionMode: action,
+      })
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isFullscreen, usingChallenge, activeSession, userNote],
+  )
+
+  const handleCopyLatex = async (feedback: AnalysisFeedback) => {
+    const latex = extractLatexForCopy(feedback.markdown)
+    try {
+      await navigator.clipboard.writeText(latex)
+      setCopiedFeedbackId(feedback.id)
+      window.setTimeout(() => setCopiedFeedbackId(null), 2000)
+    } catch {
+      // Ignore clipboard failure
+    }
+  }
+
+  // Reusable Feedback List UI (shared between normal right column & fullscreen sliding drawer)
+  const renderMentorPanelContent = () => (
+    <>
+      <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/10 pb-3">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-500/10 text-emerald-400">
+            <Sparkles className="h-4 w-4" />
+          </div>
+          <div>
+            <p className="text-[11px] font-medium tracking-wider text-emerald-400 uppercase">
+              Gemini Vision
+            </p>
+            <h2 className="text-base font-semibold text-slate-100">
+              Retour du Mentor
+            </h2>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {feedbacks.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setFeedbacks([])}
+              className="text-xs text-slate-400 transition-colors hover:text-slate-200"
+            >
+              Effacer
+            </button>
+          )}
+          {isFullscreen && (
+            <button
+              type="button"
+              aria-label="Fermer le panneau Mentor"
+              onClick={() => setIsMentorDrawerOpen(false)}
+              className="rounded-lg border border-white/10 bg-[#0B0F17] p-1.5 text-slate-300 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {analysisError && (
+        <div
+          role="alert"
+          className="mb-3 flex items-start gap-2.5 rounded-xl border border-rose-400/30 bg-rose-500/10 p-3.5 text-xs text-rose-200"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+          <span>{analysisError}</span>
+        </div>
+      )}
+
+      {isAnalyzing && (
+        <div
+          role="status"
+          className="mb-3 flex items-center gap-3 rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-4"
+        >
+          <Loader2 className="h-5 w-5 shrink-0 animate-spin text-emerald-400" />
+          <div className="text-xs">
+            <p className="font-medium text-emerald-200">
+              Le Mentor lit votre feuille…
+            </p>
+            <p className="text-slate-400">
+              Déchiffrage des équations et vérification des étapes.
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div className="flex-1 space-y-3 overflow-y-auto pr-1">
+        {feedbacks.length === 0 && !isAnalyzing ? (
+          <div className="rounded-xl border border-dashed border-white/10 bg-[#0B0F17]/50 p-5 text-center">
+            <p className="text-sm font-medium text-slate-200">
+              Prêt pour votre première tentative
+            </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+              Écrivez sur la toile, entourez une étape au{' '}
+              <strong className="text-amber-300">Lasso IA</strong> ou cliquez sur{' '}
+              <strong className="text-emerald-300">Analyser ma démo</strong>.
+            </p>
+          </div>
+        ) : (
+          feedbacks.map((item) => (
+            <article
+              key={item.id}
+              className="rounded-xl border border-white/10 bg-[#0B0F17]/80 p-4"
+            >
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                    #{item.attemptNumber}
+                  </span>
+                  <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                    {ACTION_BADGE_LABELS[item.actionMode]}
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    {item.timestamp}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {item.actionMode === 'latex' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyLatex(item)}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-400/20"
+                    >
+                      <Copy className="h-3 w-3" />
+                      {copiedFeedbackId === item.id ? 'Copié ✓' : 'Copier le LaTeX'}
+                    </button>
+                  )}
+                  {item.modelUsed && (
+                    <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[10px] text-slate-400">
+                      {item.modelUsed}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <MathMarkdown content={item.markdown} className="text-sm" />
+            </article>
+          ))
+        )}
+      </div>
+    </>
+  )
+
+  // Shared drawing tools toolbar items
+  const renderDrawingToolbarItems = (compact: boolean) => {
+    const colorSwatches = tool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS
+    const activeShapeMeta =
+      SHAPE_OPTIONS.find((s) => s.id === shapeType) ?? SHAPE_OPTIONS[0]
+    const ActiveShapeIcon = activeShapeMeta.icon
+
+    return (
+      <>
+        {/* Outils principaux : Stylo, Surligneur, Formes, Lasso, Gomme */}
+        <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
+          <button
+            type="button"
+            title="Stylo"
+            aria-label="Stylo"
+            onClick={() => {
+              setTool('pen')
+              setIsShapeMenuOpen(false)
+            }}
+            className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
+              tool === 'pen'
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+            }`}
+          >
+            <Pen className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            title="Surligneur (rendu sous l'encre)"
+            aria-label="Surligneur"
+            onClick={() => {
+              setTool('highlighter')
+              setIsShapeMenuOpen(false)
+            }}
+            className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
+              tool === 'highlighter'
+                ? 'bg-amber-400/20 text-amber-300'
+                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+            }`}
+          >
+            <Highlighter className="h-3.5 w-3.5" />
+          </button>
+
+          {/* Formes vectorielles avec sous-menu */}
+          <div className="relative">
+            <button
+              type="button"
+              title={`Formes (${activeShapeMeta.label})`}
+              aria-label="Formes géométriques"
+              onClick={() => {
+                setTool('shape')
+                setIsShapeMenuOpen((prev) => !prev)
+              }}
+              className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
+                tool === 'shape'
+                  ? 'bg-sky-500/20 text-sky-300'
+                  : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+              }`}
+            >
+              {tool === 'shape' ? (
+                <ActiveShapeIcon className="h-3.5 w-3.5" />
+              ) : (
+                <Shapes className="h-3.5 w-3.5" />
+              )}
+              <ChevronDown className="h-3 w-3 opacity-70" />
+            </button>
+
+            {isShapeMenuOpen && (
+              <div className="absolute top-9 left-0 z-40 w-44 rounded-xl border border-white/15 bg-[#0E1420] p-1.5 shadow-2xl backdrop-blur-md">
+                {SHAPE_OPTIONS.map((opt) => {
+                  const Icon = opt.icon
+                  const isActive = tool === 'shape' && shapeType === opt.id
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setShapeType(opt.id)
+                        setTool('shape')
+                        setIsShapeMenuOpen(false)
+                      }}
+                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                        isActive
+                          ? 'bg-sky-500/20 text-sky-300'
+                          : 'text-slate-300 hover:bg-white/5'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span>{opt.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            title="Lasso (sélectionner, déplacer ou analyser par IA)"
+            aria-label="Lasso"
+            onClick={() => {
+              setTool('lasso')
+              setIsShapeMenuOpen(false)
+            }}
+            className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
+              tool === 'lasso'
+                ? 'bg-violet-500/25 text-violet-300'
+                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+            }`}
+          >
+            <Lasso className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            title="Gomme (efface les traits touchés)"
+            aria-label="Gomme"
+            onClick={() => {
+              setTool('eraser')
+              setIsShapeMenuOpen(false)
+            }}
+            className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
+              tool === 'eraser'
+                ? 'bg-rose-500/20 text-rose-300'
+                : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+            }`}
+          >
+            <Eraser className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* Couleurs (adaptées au Stylo ou Surligneur) */}
+        <div
+          className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
+          role="group"
+          aria-label="Couleurs"
+        >
+          {colorSwatches.map((swatch) => {
+            const isSelected =
+              (tool === 'pen' || tool === 'highlighter' || tool === 'shape') &&
+              activeColor === swatch.value
+            return (
+              <button
+                key={swatch.id}
+                type="button"
+                title={swatch.label}
+                aria-label={swatch.label}
+                onClick={() => handleSelectColor(swatch.value)}
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-transform ${
+                  isSelected
+                    ? 'scale-105 bg-white/10 ring-2 ring-emerald-400/70'
+                    : 'hover:bg-white/5'
+                }`}
+              >
+                <span
+                  className={`h-4 w-4 rounded-full border border-white/20 ${
+                    tool === 'highlighter' ? 'opacity-75' : ''
+                  }`}
+                  style={{ backgroundColor: swatch.value }}
+                />
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Épaisseurs */}
+        <div
+          className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
+          role="group"
+          aria-label="Épaisseur du trait"
+        >
+          {PEN_SIZES.map((preset) => {
+            const isSelected = size === preset.value
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                title={preset.label}
+                aria-label={`Épaisseur ${preset.label}`}
+                onClick={() => setSize(preset.value)}
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+                  isSelected
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                }`}
+              >
+                <span className={`rounded-full bg-current ${preset.dotClass}`} />
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Undo / Redo / Effacer */}
+        <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
+          <button
+            type="button"
+            title="Annuler"
+            aria-label="Annuler"
+            disabled={!historyState.canUndo || Boolean(importedImage)}
+            onClick={() => whiteboardRef.current?.undo()}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Rétablir"
+            aria-label="Rétablir"
+            disabled={!historyState.canRedo || Boolean(importedImage)}
+            onClick={() => whiteboardRef.current?.redo()}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            <Redo2 className="h-3.5 w-3.5" />
+          </button>
+          {!compact && (
+            <button
+              type="button"
+              title="Effacer toute la page"
+              aria-label="Effacer tout"
+              disabled={historyState.isEmpty || Boolean(importedImage)}
+              onClick={() => whiteboardRef.current?.clear()}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-rose-500/15 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-35"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Fond : Points / Grille / Ligné / Uni */}
+        <div
+          className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
+          role="group"
+          aria-label="Fond du tableau"
+        >
+          {BACKGROUNDS.map((bg) => {
+            const Icon = bg.icon
+            const isSelected = background === bg.id
+            return (
+              <button
+                key={bg.id}
+                type="button"
+                title={`Fond ${bg.label}`}
+                aria-label={`Fond ${bg.label}`}
+                onClick={() => handleBackgroundChange(bg.id)}
+                className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
+                  isSelected
+                    ? 'bg-white/10 text-slate-100'
+                    : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {!compact && <span className="hidden xl:inline">{bg.label}</span>}
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Toggle Mode Stylet seul */}
+        <button
+          type="button"
+          onClick={() => setPenOnly((prev) => !prev)}
+          aria-pressed={penOnly}
+          title="Stylet seul : le stylet écrit, 1 doigt déplace la feuille"
+          className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+            penOnly
+              ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+              : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:border-white/20'
+          }`}
+        >
+          <Shield className="h-3.5 w-3.5" />
+          {!compact && <span>Stylet seul</span>}
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              penOnly ? 'bg-emerald-400' : 'bg-slate-600'
+            }`}
+          />
+        </button>
+      </>
+    )
+  }
+
+  // =========================================================================
+  // MODE PLEIN ÉCRAN (FOCUS TABLETTE — 100vw × 100dvh)
+  // =========================================================================
+  if (isFullscreen) {
+    return (
+      <div className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#0B0F17]">
+        {/* Toile plein écran */}
+        <div className="relative h-full w-full flex-1">
+          {activePage ? (
+            <WhiteboardCanvas
+              ref={whiteboardRef}
+              pageId={activePage.id}
+              initialStrokes={activePage.strokes}
+              tool={tool}
+              color={activeColor}
+              size={size}
+              shapeType={shapeType}
+              background={background}
+              penOnly={penOnly}
+              onHistoryChange={handleHistoryChange}
+              onStrokesChange={handleStrokesChange}
+              onLassoAiAction={(action, ids) => void handleLassoAiAction(action, ids)}
+              className="rounded-none"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center text-xs text-slate-500">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin text-emerald-400" />
+              Ouverture du cahier…
+            </div>
+          )}
+
+          {/* Barre d'outils flottante centrée en haut */}
+          <div className="pointer-events-none fixed inset-x-0 top-3 z-30 flex justify-center px-3">
+            {isFloatingToolbarCollapsed ? (
+              <div className="pointer-events-auto flex items-center gap-2 rounded-2xl border border-white/15 bg-[#0E1420]/90 px-3 py-1.5 shadow-xl backdrop-blur-md">
+                <button
+                  type="button"
+                  onClick={() => setIsFloatingToolbarCollapsed(false)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:text-emerald-300"
+                >
+                  <ChevronDown className="h-4 w-4" />
+                  Outils ({activePageIndex + 1}/{Math.max(1, pages.length)})
+                </button>
+                <span className="h-4 w-px bg-white/15" />
+                <button
+                  type="button"
+                  onClick={() => toggleFullscreenWithBrowser(false)}
+                  title="Quitter le plein écran (Échap / F)"
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-300 hover:bg-white/10"
+                >
+                  <Minimize2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : (
+              <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/15 bg-[#0E1420]/90 px-2.5 py-2 shadow-2xl backdrop-blur-md">
+                {renderDrawingToolbarItems(true)}
+
+                {/* Sélecteur de page compact */}
+                <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
+                  <button
+                    type="button"
+                    aria-label="Page précédente"
+                    disabled={activePageIndex <= 0}
+                    onClick={() => void handleSwitchPage(activePageIndex - 1)}
+                    className="flex h-7 w-6 items-center justify-center rounded-lg text-slate-300 hover:bg-white/5 disabled:opacity-35"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="px-1 font-mono text-[11px] text-slate-200">
+                    {activePageIndex >= 0 ? activePageIndex + 1 : 1}/
+                    {Math.max(1, pages.length)}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Page suivante"
+                    disabled={activePageIndex < 0 || activePageIndex >= pages.length - 1}
+                    onClick={() => void handleSwitchPage(activePageIndex + 1)}
+                    className="flex h-7 w-6 items-center justify-center rounded-lg text-slate-300 hover:bg-white/5 disabled:opacity-35"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    title="Nouvelle page"
+                    aria-label="Nouvelle page"
+                    disabled={!dbReady}
+                    onClick={() => void handleAddPage()}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {/* Analyser + Tiroir Mentor */}
+                <button
+                  type="button"
+                  disabled={isAnalyzing}
+                  onClick={() => void handleAnalyzeFull()}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {isAnalyzing ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  <span>Analyser</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsMentorDrawerOpen((prev) => !prev)}
+                  title="Afficher / Masquer le panneau Mentor"
+                  className={`relative inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                    isMentorDrawerOpen
+                      ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-white/25'
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  {feedbacks.length > 0 && (
+                    <span className="rounded-full bg-emerald-500/25 px-1.5 text-[10px] font-semibold text-emerald-300">
+                      {feedbacks.length}
+                    </span>
+                  )}
+                </button>
+
+                {/* Replier barre / Quitter plein écran */}
+                <button
+                  type="button"
+                  title="Replier la barre"
+                  aria-label="Replier la barre"
+                  onClick={() => setIsFloatingToolbarCollapsed(true)}
+                  className="flex h-9 w-8 items-center justify-center rounded-xl border border-white/10 bg-[#0B0F17] text-slate-400 hover:text-slate-100"
+                >
+                  <ChevronUp className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  title="Quitter le plein écran (Échap / F)"
+                  aria-label="Quitter le plein écran"
+                  onClick={() => toggleFullscreenWithBrowser(false)}
+                  className="inline-flex h-9 items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] px-2.5 text-xs font-medium text-slate-200 hover:border-amber-400/35 hover:text-amber-200"
+                >
+                  <Minimize2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Quitter</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Tiroir coulissant Retour du Mentor (droite en paysage, bas en portrait) */}
+          {isMentorDrawerOpen && (
+            <aside className="fixed inset-x-0 bottom-0 z-40 flex h-[52dvh] flex-col rounded-t-2xl border-t border-white/15 bg-[#131A26]/95 p-4 shadow-2xl backdrop-blur-md md:inset-y-0 md:right-0 md:left-auto md:h-auto md:w-[400px] md:rounded-t-none md:rounded-l-2xl md:border-t-0 md:border-l">
+              {renderMentorPanelContent()}
+            </aside>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  // =========================================================================
+  // MODE NORMAL (AVEC NAVIGATION APP)
+  // =========================================================================
   return (
     <div className="mx-auto max-w-[1440px] space-y-3.5">
       {/* Bandeau clé API manquante */}
@@ -519,7 +1267,6 @@ export function AtelierView({
       {/* Barre compacte Cahiers & Multi-pages (IndexedDB / Dexie) */}
       <section className="rounded-2xl border border-white/10 bg-[#131A26]">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
-          {/* Sélecteur de cahier (ouvre le tiroir repliable) */}
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -547,7 +1294,6 @@ export function AtelierView({
             </span>
           </div>
 
-          {/* Navigateur Multi-pages : ← Page X / N → + Page | Suppr */}
           <div className="flex flex-wrap items-center gap-1.5">
             <div className="flex items-center rounded-xl border border-white/10 bg-[#0B0F17] p-0.5">
               <button
@@ -615,6 +1361,17 @@ export function AtelierView({
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
             )}
+
+            {/* Bouton Plein écran bien visible */}
+            <button
+              type="button"
+              onClick={() => toggleFullscreenWithBrowser(true)}
+              title="Passer en mode Plein écran (touche F)"
+              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span>Plein écran</span>
+            </button>
           </div>
         </div>
 
@@ -731,7 +1488,6 @@ export function AtelierView({
               })}
             </div>
 
-            {/* Création d'un nouveau cahier */}
             <form
               onSubmit={(e) => void handleCreateNotebook(e)}
               className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3"
@@ -778,7 +1534,7 @@ export function AtelierView({
         )}
       </section>
 
-      {/* Bandeau de contexte repliable (Défi Explorer ou Mode libre) */}
+      {/* Bandeau de contexte repliable */}
       <section className="rounded-2xl border border-white/10 bg-[#131A26]">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
           <button
@@ -806,7 +1562,8 @@ export function AtelierView({
               <h1 className="truncate text-sm font-semibold text-slate-100">
                 {usingChallenge && activeSession
                   ? activeSession.challenge.title
-                  : userNote.trim() || 'Mode libre — cliquez pour préciser un contexte optionnel'}
+                  : userNote.trim() ||
+                    'Mode libre — cliquez pour préciser un contexte optionnel'}
               </h1>
             </div>
             <span className="ml-1 shrink-0 text-slate-400">
@@ -870,180 +1627,7 @@ export function AtelierView({
         <section className="flex flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#131A26]">
           {/* Barre d'outils compacte */}
           <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-[#0E1420] px-3 py-2.5">
-            {/* Couleurs */}
-            <div
-              className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
-              role="group"
-              aria-label="Couleurs du stylo"
-            >
-              {PEN_COLORS.map((swatch) => {
-                const isSelected = tool === 'pen' && color === swatch.value
-                return (
-                  <button
-                    key={swatch.id}
-                    type="button"
-                    title={swatch.label}
-                    aria-label={swatch.label}
-                    onClick={() => handleSelectColor(swatch.value)}
-                    className={`flex h-7 w-7 items-center justify-center rounded-lg transition-transform ${
-                      isSelected
-                        ? 'scale-105 bg-white/10 ring-2 ring-emerald-400/70'
-                        : 'hover:bg-white/5'
-                    }`}
-                  >
-                    <span
-                      className="h-4 w-4 rounded-full border border-white/20"
-                      style={{ backgroundColor: swatch.value }}
-                    />
-                  </button>
-                )
-              })}
-            </div>
-
-            {/* Épaisseurs */}
-            <div
-              className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
-              role="group"
-              aria-label="Épaisseur du trait"
-            >
-              {PEN_SIZES.map((preset) => {
-                const isSelected = size === preset.value
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    title={preset.label}
-                    aria-label={`Épaisseur ${preset.label}`}
-                    onClick={() => {
-                      setSize(preset.value)
-                      setTool('pen')
-                    }}
-                    className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-                      isSelected
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                    }`}
-                  >
-                    <span className={`rounded-full bg-current ${preset.dotClass}`} />
-                  </button>
-                )
-              })}
-            </div>
-
-            {/* Stylo / Gomme */}
-            <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
-              <button
-                type="button"
-                title="Stylo"
-                aria-label="Stylo"
-                onClick={() => setTool('pen')}
-                className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
-                  tool === 'pen'
-                    ? 'bg-emerald-500/20 text-emerald-300'
-                    : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                }`}
-              >
-                <Pen className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Gomme (efface les traits touchés)"
-                aria-label="Gomme"
-                onClick={() => setTool('eraser')}
-                className={`flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
-                  tool === 'eraser'
-                    ? 'bg-amber-400/20 text-amber-300'
-                    : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                }`}
-              >
-                <Eraser className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Gomme</span>
-              </button>
-            </div>
-
-            {/* Undo / Redo / Effacer */}
-            <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1">
-              <button
-                type="button"
-                title="Annuler"
-                aria-label="Annuler"
-                disabled={!historyState.canUndo || Boolean(importedImage)}
-                onClick={() => whiteboardRef.current?.undo()}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-35"
-              >
-                <Undo2 className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Rétablir"
-                aria-label="Rétablir"
-                disabled={!historyState.canRedo || Boolean(importedImage)}
-                onClick={() => whiteboardRef.current?.redo()}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-35"
-              >
-                <Redo2 className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Effacer tout"
-                aria-label="Effacer tout"
-                disabled={historyState.isEmpty || Boolean(importedImage)}
-                onClick={() => whiteboardRef.current?.clear()}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-rose-500/15 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-35"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            {/* Fond : Points / Grille / Ligné / Uni */}
-            <div
-              className="flex items-center gap-1 rounded-xl border border-white/10 bg-[#0B0F17] p-1"
-              role="group"
-              aria-label="Fond du tableau"
-            >
-              {BACKGROUNDS.map((bg) => {
-                const Icon = bg.icon
-                const isSelected = background === bg.id
-                return (
-                  <button
-                    key={bg.id}
-                    type="button"
-                    title={`Fond ${bg.label}`}
-                    aria-label={`Fond ${bg.label}`}
-                    onClick={() => handleBackgroundChange(bg.id)}
-                    className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition-colors ${
-                      isSelected
-                        ? 'bg-white/10 text-slate-100'
-                        : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span className="hidden xl:inline">{bg.label}</span>
-                  </button>
-                )
-              })}
-            </div>
-
-            {/* Toggle Mode Stylet seul (1 doigt = pan, stylet = écriture) */}
-            <button
-              type="button"
-              onClick={() => setPenOnly((prev) => !prev)}
-              aria-pressed={penOnly}
-              title="Stylet seul : le stylet écrit, 1 doigt déplace la feuille"
-              className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors ${
-                penOnly
-                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
-                  : 'border-white/10 bg-[#0B0F17] text-slate-300 hover:border-white/20'
-              }`}
-            >
-              <Shield className="h-3.5 w-3.5" />
-              <span>Stylet seul</span>
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  penOnly ? 'bg-emerald-400' : 'bg-slate-600'
-                }`}
-              />
-            </button>
+            {renderDrawingToolbarItems(false)}
 
             {/* Bouton Importer photo */}
             <input
@@ -1064,8 +1648,7 @@ export function AtelierView({
           </div>
 
           {/* Zone d'ardoise ou aperçu photo */}
-          <div className="relative h-[420px] sm:h-[500px] lg:h-[560px]">
-            {/* On garde le canvas monté (caché si photo) pour ne jamais perdre les traits */}
+          <div className="relative h-[440px] sm:h-[520px] lg:h-[580px]">
             <div className={importedImage ? 'hidden' : 'h-full w-full'}>
               {activePage ? (
                 <WhiteboardCanvas
@@ -1073,12 +1656,16 @@ export function AtelierView({
                   pageId={activePage.id}
                   initialStrokes={activePage.strokes}
                   tool={tool}
-                  color={color}
+                  color={activeColor}
                   size={size}
+                  shapeType={shapeType}
                   background={background}
                   penOnly={penOnly}
                   onHistoryChange={handleHistoryChange}
                   onStrokesChange={handleStrokesChange}
+                  onLassoAiAction={(action, ids) =>
+                    void handleLassoAiAction(action, ids)
+                  }
                   className="rounded-none"
                 />
               ) : (
@@ -1117,13 +1704,12 @@ export function AtelierView({
               </div>
             )}
 
-            {/* Indicateur discret en bas du tableau si vide */}
             {!importedImage && activePage && historyState.isEmpty && (
               <div className="pointer-events-none absolute inset-x-0 bottom-12 flex justify-center px-4 sm:bottom-4">
                 <span className="rounded-full border border-white/10 bg-[#0B0F17]/85 px-3.5 py-1.5 text-center text-xs text-slate-400 backdrop-blur-sm">
                   {penOnly
                     ? 'Stylet seul : écrivez au stylet · 1 doigt déplace · 2 doigts zooment'
-                    : 'Écrivez au stylet ou à la souris · 2 doigts ou Ctrl+Molette pour zoomer · Espace+Glisser pour déplacer'}
+                    : 'Cliquez sur Plein écran (F) pour écrire sur toute la tablette'}
                 </span>
               </div>
             )}
@@ -1134,13 +1720,13 @@ export function AtelierView({
             <p className="text-xs text-slate-400">
               {importedImage
                 ? 'Source active : photo importée'
-                : 'Source active : page complète (export PNG indépendant du zoom)'}
+                : 'Source active : page complète (ou sélection au Lasso IA)'}
             </p>
 
             <button
               type="button"
               disabled={isAnalyzing}
-              onClick={() => void handleAnalyze()}
+              onClick={() => void handleAnalyzeFull()}
               className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-emerald-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {isAnalyzing ? (
@@ -1159,102 +1745,8 @@ export function AtelierView({
         </section>
 
         {/* Colonne droite : Panneau Retour du Mentor */}
-        <section className="flex flex-col rounded-2xl border border-white/10 bg-[#131A26] p-4 sm:p-5 lg:max-h-[680px]">
-          <div className="mb-4 flex items-center justify-between gap-2 border-b border-white/10 pb-3">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-500/10 text-emerald-400">
-                <Sparkles className="h-4 w-4" />
-              </div>
-              <div>
-                <p className="text-[11px] font-medium tracking-wider text-emerald-400 uppercase">
-                  Gemini Vision
-                </p>
-                <h2 className="text-base font-semibold text-slate-100">
-                  Retour du Mentor
-                </h2>
-              </div>
-            </div>
-
-            {feedbacks.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setFeedbacks([])}
-                className="text-xs text-slate-400 transition-colors hover:text-slate-200"
-              >
-                Effacer l&apos;historique
-              </button>
-            )}
-          </div>
-
-          {analysisError && (
-            <div
-              role="alert"
-              className="mb-4 flex items-start gap-2.5 rounded-xl border border-rose-400/30 bg-rose-500/10 p-3.5 text-xs text-rose-200"
-            >
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-              <span>{analysisError}</span>
-            </div>
-          )}
-
-          {isAnalyzing && (
-            <div
-              role="status"
-              className="mb-4 flex items-center gap-3 rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-4"
-            >
-              <Loader2 className="h-5 w-5 shrink-0 animate-spin text-emerald-400" />
-              <div className="text-xs">
-                <p className="font-medium text-emerald-200">
-                  Le Mentor lit votre feuille…
-                </p>
-                <p className="text-slate-400">
-                  Déchiffrage des équations et vérification des étapes.
-                </p>
-              </div>
-            </div>
-          )}
-
-          <div className="flex-1 space-y-4 overflow-y-auto pr-1">
-            {feedbacks.length === 0 && !isAnalyzing ? (
-              <div className="rounded-xl border border-dashed border-white/10 bg-[#0B0F17]/50 p-5 text-center">
-                <p className="text-sm font-medium text-slate-200">
-                  Prêt pour votre première tentative
-                </p>
-                <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                  Posez vos équations sur le tableau (ou importez une photo de votre
-                  feuille), puis cliquez sur{' '}
-                  <strong className="text-emerald-300">Analyser ma démo</strong>. Le
-                  Mentor validera ce qui est juste et vous guidera sur la prochaine
-                  étape.
-                </p>
-              </div>
-            ) : (
-              feedbacks.map((item) => (
-                <article
-                  key={item.id}
-                  className="rounded-xl border border-white/10 bg-[#0B0F17]/80 p-4"
-                >
-                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
-                    <div className="flex items-center gap-2">
-                      <span className="rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
-                        Tentative #{item.attemptNumber}
-                      </span>
-                      <span className="text-[11px] text-slate-500">
-                        {item.timestamp} ·{' '}
-                        {item.source === 'photo' ? 'Photo' : 'Tableau'}
-                      </span>
-                    </div>
-                    {item.modelUsed && (
-                      <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[10px] text-slate-400">
-                        {item.modelUsed}
-                      </span>
-                    )}
-                  </div>
-
-                  <MathMarkdown content={item.markdown} className="text-sm" />
-                </article>
-              ))
-            )}
-          </div>
+        <section className="flex flex-col rounded-2xl border border-white/10 bg-[#131A26] p-4 sm:p-5 lg:max-h-[700px]">
+          {renderMentorPanelContent()}
         </section>
       </div>
     </div>

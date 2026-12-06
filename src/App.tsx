@@ -35,6 +35,18 @@ export function App() {
   const [hasApiKey, setHasApiKey] = useState<boolean>(() => Boolean(getApiKey()))
   const [selectedModel, setSelectedModel] = useState<string>(() => getSelectedModel())
   const [libraryCount, setLibraryCount] = useState<number>(() => getLibraryItems().length)
+  const [isAtelierFullscreen, setIsAtelierFullscreen] = useState(false)
+
+  const handleSelectTab = useCallback((tab: TabId) => {
+    setActiveTab(tab)
+    if (tab !== 'atelier') {
+      setIsAtelierFullscreen(false)
+    }
+  }, [])
+
+  const handleToggleFullscreen = useCallback((next?: boolean) => {
+    setIsAtelierFullscreen((prev) => (next !== undefined ? next : !prev))
+  }, [])
 
   const refreshApiStatus = useCallback(() => {
     setHasApiKey(Boolean(getApiKey()))
@@ -55,9 +67,12 @@ export function App() {
     setActiveTab('explorer')
   }, [])
 
+  const hideChrome = activeTab === 'atelier' && isAtelierFullscreen
+
   return (
     <div className="min-h-dvh bg-[#0B0F17] text-slate-100 md:flex">
       {/* Barre latérale compacte — Tablette / Desktop (md+) */}
+      {!hideChrome && (
       <aside className="hidden md:sticky md:top-0 md:flex md:h-dvh md:w-64 md:shrink-0 md:flex-col md:border-r md:border-white/10 md:bg-[#0E1420]">
         <div className="flex items-center gap-3 border-b border-white/10 px-5 py-5">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-400/25 bg-emerald-500/10 text-emerald-400">
@@ -107,7 +122,7 @@ export function App() {
         <div className="border-t border-white/10 p-4">
           <button
             type="button"
-            onClick={() => setActiveTab('parametres')}
+            onClick={() => handleSelectTab('parametres')}
             className="flex w-full items-center justify-between rounded-xl border border-white/10 bg-[#131A26] px-3 py-2.5 text-left transition-colors hover:border-white/20"
           >
             <div className="min-w-0">
@@ -127,8 +142,10 @@ export function App() {
           </button>
         </div>
       </aside>
+      )}
 
       {/* En-tête mobile (< md) */}
+      {!hideChrome && (
       <header className="sticky top-0 z-20 flex items-center justify-between border-b border-white/10 bg-[#0B0F17]/90 px-4 py-3 backdrop-blur-md md:hidden">
         <div className="flex items-center gap-2.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-400/25 bg-emerald-500/10 text-emerald-400">
@@ -161,15 +178,16 @@ export function App() {
           {hasApiKey ? 'API prête' : 'Configurer API'}
         </button>
       </header>
+      )}
 
       {/* Contenu principal */}
-      <main className="flex-1 px-4 pt-6 pb-28 sm:px-6 md:px-10 md:py-8">
+      <main className={hideChrome ? 'flex-1' : 'flex-1 px-4 pt-6 pb-28 sm:px-6 md:px-10 md:py-8'}>
         {activeTab === 'explorer' && (
           <ExploreView
             activeSession={activeSession}
             onSessionChange={setActiveSession}
             hasApiKey={hasApiKey}
-            onOpenSettings={() => setActiveTab('parametres')}
+            onOpenSettings={() => handleSelectTab('parametres')}
             onOpenInAtelier={handleOpenInAtelier}
             onLibraryChanged={refreshLibraryCount}
           />
@@ -178,7 +196,9 @@ export function App() {
         {activeTab === 'atelier' && (
           <AtelierView
             activeSession={activeSession}
-            onGoToSettings={() => setActiveTab('parametres')}
+            isFullscreen={isAtelierFullscreen}
+            onToggleFullscreen={handleToggleFullscreen}
+            onGoToSettings={() => handleSelectTab('parametres')}
           />
         )}
 
@@ -188,7 +208,7 @@ export function App() {
             onOpenInAtelier={handleOpenInAtelier}
             onGoToExplore={() => {
               setActiveSession(null)
-              setActiveTab('explorer')
+              handleSelectTab('explorer')
             }}
             onLibraryChanged={refreshLibraryCount}
           />
@@ -200,6 +220,7 @@ export function App() {
       </main>
 
       {/* Barre de navigation fixe en bas — Mobile (< md) */}
+      {!hideChrome && (
       <nav
         aria-label="Navigation mobile"
         className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-white/10 bg-[#0E1420]/95 backdrop-blur-md md:hidden"
@@ -212,7 +233,7 @@ export function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => handleSelectTab(item.id)}
                 aria-current={isActive ? 'page' : undefined}
                 className={`flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[11px] font-medium transition-colors ${
                   isActive
@@ -227,6 +248,7 @@ export function App() {
           })}
         </div>
       </nav>
+      )}
     </div>
   )
 }

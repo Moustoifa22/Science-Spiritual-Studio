@@ -6,16 +6,25 @@ import {
   useRef,
   useState,
 } from 'react'
-import { RotateCcw } from 'lucide-react'
+import {
+  CheckCircle2,
+  Copy,
+  HelpCircle,
+  RotateCcw,
+  Sigma,
+  Trash2,
+} from 'lucide-react'
 import { getStroke } from 'perfect-freehand'
 import type {
   PageBackground,
+  ShapeKind,
   StrokePoint,
   VectorStroke,
 } from '../services/atelierDb'
 
-export type WhiteboardTool = 'pen' | 'eraser'
+export type WhiteboardTool = 'pen' | 'highlighter' | 'shape' | 'lasso' | 'eraser'
 export type WhiteboardBackground = PageBackground
+export type LassoAiAction = 'verify' | 'explain' | 'latex'
 
 export interface WhiteboardHistoryState {
   canUndo: boolean
@@ -29,17 +38,21 @@ export interface WhiteboardCanvasProps {
   tool: WhiteboardTool
   color: string
   size: number
+  shapeType?: ShapeKind
   background: WhiteboardBackground
   penOnly: boolean
   wheelZoom?: boolean
   onHistoryChange?: (state: WhiteboardHistoryState) => void
   onStrokesChange?: (strokes: VectorStroke[]) => void
+  onLassoAiAction?: (action: LassoAiAction, selectedIds: string[]) => void
   className?: string
 }
 
 export interface WhiteboardCanvasHandle {
   exportPngBase64: () => string | null
+  exportSelectionPngBase64: (selectedIds: string[]) => string | null
   getStrokes: () => VectorStroke[]
+  clearSelection: () => void
   resetView: () => void
   undo: () => void
   redo: () => void
@@ -67,9 +80,32 @@ interface PinchSnapshot {
   offsetY: number
 }
 
+interface WorldBounds {
+  minX: number
+  minY: number
+  maxX: number
+  maxY: number
+}
+
 const CANVAS_BG_COLOR = '#0B0F17'
 const MIN_SCALE = 0.5
 const MAX_SCALE = 3
+
+function makeStrokeId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `st-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function normalizeStrokes(strokes: VectorStroke[]): VectorStroke[] {
+  return strokes.map((s) => ({
+    ...s,
+    id: s.id || makeStrokeId(),
+    kind: s.kind ?? 'pen',
+    points: s.points.map((p) => ({ ...p })),
+  }))
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
@@ -85,10 +121,11 @@ function drawFreehandStroke(
 ): void {
   if (stroke.points.length === 0) return
 
+  const isHighlighter = stroke.kind === 'highlighter'
   const inputPoints = stroke.points.map((pt) => [pt.x, pt.y, pt.pressure])
   const outline = getStroke(inputPoints, {
     size: stroke.size,
-    thinning: 0.55,
+    thinning: isHighlighter ? 0.08 : 0.55,
     smoothing: 0.5,
     streamline: 0.45,
     easing: (t) => t,
@@ -99,6 +136,10 @@ function drawFreehandStroke(
 
   if (outline.length === 0) return
 
+  ctx.save()
+  if (isHighlighter) {
+    ctx.globalAlpha = stroke.opacity ?? 0.35
+  }
   ctx.fillStyle = stroke.color
   ctx.beginPath()
 
@@ -106,6 +147,7 @@ function drawFreehandStroke(
     const [x, y] = outline[0]
     ctx.arc(x, y, stroke.size / 2, 0, Math.PI * 2)
     ctx.fill()
+    ctx.restore()
     return
   }
 
@@ -120,6 +162,192 @@ function drawFreehandStroke(
 
   ctx.closePath()
   ctx.fill()
+  ctx.restore()
+}
+
+function drawArrowHead(
+  ctx: CanvasRenderingContext2D,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  headLength: number,
+): void {
+  const angle = Math.atan2(toY - fromY, toX - fromX)
+  const spread = Math.PI / 7
+  ctx.beginPath()
+  ctx.moveTo(toX, toY)
+  ctx.lineTo(
+    toX - headLength * Math.cos(angle - spread),
+    toY - headLength * Math.sin(angle - spread),
+  )
+  ctx.lineTo(
+    toX - headLength * Math.cos(angle + spread),
+    toY - headLength * Math.sin(angle + spread),
+  )
+  ctx.closePath()
+  ctx.fill()
+}
+
+function drawVectorShape(
+  ctx: CanvasRenderingContext2D,
+  stroke: VectorStroke,
+): void {
+  if (stroke.points.length < 2) return
+  const p1 = stroke.points[0]
+  const p2 = stroke.points[stroke.points.length - 1]
+  const shapeType: ShapeKind = stroke.shapeType ?? 'line'
+  const lineWidth = Math.max(1.8, stroke.size * 0.5)
+
+  ctx.save()
+  ctx.strokeStyle = stroke.color
+  ctx.fillStyle = stroke.color
+  ctx.lineWidth = lineWidth
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+
+  if (shapeType === 'line') {
+    ctx.beginPath()
+    ctx.moveTo(p1.x, p1.y)
+    ctx.lineTo(p2.x, p2.y)
+    ctx.stroke()
+    ctx.restore()
+    return
+  }
+
+  if (shapeType === 'arrow') {
+    const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+    const headLen = Math.min(20, Math.max(10, dist * 0.16), lineWidth * 4.5)
+    ctx.beginPath()
+    ctx.moveTo(p1.x, p1.y)
+    ctx.lineTo(p2.x, p2.y)
+    ctx.stroke()
+    if (dist > 6) {
+      drawArrowHead(ctx, p1.x, p1.y, p2.x, p2.y, headLen)
+    }
+    ctx.restore()
+    return
+  }
+
+  if (shapeType === 'rect') {
+    const x = Math.min(p1.x, p2.x)
+    const y = Math.min(p1.y, p2.y)
+    const w = Math.abs(p2.x - p1.x)
+    const h = Math.abs(p2.y - p1.y)
+    ctx.strokeRect(x, y, w, h)
+    ctx.restore()
+    return
+  }
+
+  if (shapeType === 'circle') {
+    const cx = (p1.x + p2.x) / 2
+    const cy = (p1.y + p2.y) / 2
+    const rx = Math.abs(p2.x - p1.x) / 2
+    const ry = Math.abs(p2.y - p1.y) / 2
+    ctx.beginPath()
+    ctx.ellipse(cx, cy, Math.max(1, rx), Math.max(1, ry), 0, 0, Math.PI * 2)
+    ctx.stroke()
+    ctx.restore()
+    return
+  }
+
+  if (shapeType === 'axes') {
+    const minX = Math.min(p1.x, p2.x)
+    const maxX = Math.max(p1.x, p2.x)
+    const minY = Math.min(p1.y, p2.y)
+    const maxY = Math.max(p1.y, p2.y)
+    const cx = (minX + maxX) / 2
+    const cy = (minY + maxY) / 2
+    const w = Math.max(40, maxX - minX)
+    const h = Math.max(40, maxY - minY)
+    const left = cx - w / 2
+    const right = cx + w / 2
+    const top = cy - h / 2
+    const bottom = cy + h / 2
+    const headLen = Math.min(14, Math.max(8, Math.min(w, h) * 0.1))
+
+    // X axis
+    ctx.beginPath()
+    ctx.moveTo(left, cy)
+    ctx.lineTo(right, cy)
+    ctx.stroke()
+    drawArrowHead(ctx, left, cy, right, cy, headLen)
+
+    // Y axis (pointing up)
+    ctx.beginPath()
+    ctx.moveTo(cx, bottom)
+    ctx.lineTo(cx, top)
+    ctx.stroke()
+    drawArrowHead(ctx, cx, bottom, cx, top, headLen)
+
+    // Graduation ticks
+    const step = 28
+    const tickHalf = 4
+    ctx.lineWidth = Math.max(1.2, lineWidth * 0.7)
+    ctx.beginPath()
+    for (let x = cx + step; x < right - headLen; x += step) {
+      ctx.moveTo(x, cy - tickHalf)
+      ctx.lineTo(x, cy + tickHalf)
+    }
+    for (let x = cx - step; x > left + 6; x -= step) {
+      ctx.moveTo(x, cy - tickHalf)
+      ctx.lineTo(x, cy + tickHalf)
+    }
+    for (let y = cy - step; y > top + headLen; y -= step) {
+      ctx.moveTo(cx - tickHalf, y)
+      ctx.lineTo(cx + tickHalf, y)
+    }
+    for (let y = cy + step; y < bottom - 6; y += step) {
+      ctx.moveTo(cx - tickHalf, y)
+      ctx.lineTo(cx + tickHalf, y)
+    }
+    ctx.stroke()
+
+    // Labels O, x, y
+    ctx.font = 'italic 600 13px ui-serif, Georgia, serif'
+    ctx.fillText('O', cx - 15, cy + 16)
+    ctx.fillText('x', right - 12, cy + 16)
+    ctx.fillText('y', cx + 10, top + 14)
+
+    ctx.restore()
+  }
+}
+
+function drawAnyStroke(
+  ctx: CanvasRenderingContext2D,
+  stroke: VectorStroke,
+): void {
+  if (stroke.kind === 'shape') {
+    drawVectorShape(ctx, stroke)
+    return
+  }
+  drawFreehandStroke(ctx, stroke)
+}
+
+function drawStrokeListLayered(
+  ctx: CanvasRenderingContext2D,
+  strokes: VectorStroke[],
+  activeStroke?: VectorStroke | null,
+): void {
+  // 1. Highlighters underneath normal ink & shapes
+  for (const stroke of strokes) {
+    if (stroke.kind === 'highlighter') {
+      drawFreehandStroke(ctx, stroke)
+    }
+  }
+  if (activeStroke && activeStroke.kind === 'highlighter') {
+    drawFreehandStroke(ctx, activeStroke)
+  }
+
+  // 2. Normal ink & shapes on top
+  for (const stroke of strokes) {
+    if (stroke.kind !== 'highlighter') {
+      drawAnyStroke(ctx, stroke)
+    }
+  }
+  if (activeStroke && activeStroke.kind !== 'highlighter') {
+    drawAnyStroke(ctx, activeStroke)
+  }
 }
 
 function drawWorldBackground(
@@ -129,7 +357,6 @@ function drawWorldBackground(
   camera: CameraState,
   background: WhiteboardBackground,
 ): void {
-  // Fill screen background in screen space
   ctx.save()
   ctx.fillStyle = CANVAS_BG_COLOR
   ctx.fillRect(0, 0, width, height)
@@ -199,7 +426,6 @@ function drawWorldBackground(
     }
     ctx.stroke()
 
-    // Subtle vertical margin line at x = 64
     ctx.strokeStyle = 'rgba(52, 211, 153, 0.18)'
     ctx.beginPath()
     ctx.moveTo(64, worldTop)
@@ -245,6 +471,46 @@ function strokeHitTest(
   const pts = stroke.points
 
   if (pts.length === 0) return false
+
+  if (stroke.kind === 'shape' && pts.length >= 2) {
+    const p1 = pts[0]
+    const p2 = pts[pts.length - 1]
+    const shapeType = stroke.shapeType ?? 'line'
+
+    if (shapeType === 'line' || shapeType === 'arrow') {
+      return distToSegmentSquared(x, y, p1.x, p1.y, p2.x, p2.y) <= hitRadiusSq
+    }
+
+    const minX = Math.min(p1.x, p2.x) - hitRadius
+    const maxX = Math.max(p1.x, p2.x) + hitRadius
+    const minY = Math.min(p1.y, p2.y) - hitRadius
+    const maxY = Math.max(p1.y, p2.y) + hitRadius
+    if (x < minX || x > maxX || y < minY || y > maxY) return false
+
+    if (shapeType === 'axes') {
+      const cx = (p1.x + p2.x) / 2
+      const cy = (p1.y + p2.y) / 2
+      return (
+        distToSegmentSquared(x, y, minX, cy, maxX, cy) <= hitRadiusSq ||
+        distToSegmentSquared(x, y, cx, minY, cx, maxY) <= hitRadiusSq
+      )
+    }
+
+    // Rect or Circle: check edges or interior near border
+    const inMinX = Math.min(p1.x, p2.x) + hitRadius
+    const inMaxX = Math.max(p1.x, p2.x) - hitRadius
+    const inMinY = Math.min(p1.y, p2.y) + hitRadius
+    const inMaxY = Math.max(p1.y, p2.y) - hitRadius
+    const strictlyInside =
+      inMaxX > inMinX &&
+      inMaxY > inMinY &&
+      x > inMinX &&
+      x < inMaxX &&
+      y > inMinY &&
+      y < inMaxY
+    return !strictlyInside
+  }
+
   if (pts.length === 1) {
     const dx = x - pts[0].x
     const dy = y - pts[0].y
@@ -265,6 +531,118 @@ function strokeHitTest(
   return false
 }
 
+function pointInPolygon(
+  x: number,
+  y: number,
+  polygon: Array<{ x: number; y: number }>,
+): boolean {
+  let inside = false
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i, i += 1) {
+    const xi = polygon[i].x
+    const yi = polygon[i].y
+    const xj = polygon[j].x
+    const yj = polygon[j].y
+
+    const intersect =
+      yi > y !== yj > y &&
+      x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi
+    if (intersect) inside = !inside
+  }
+  return inside
+}
+
+function isStrokeInLasso(
+  stroke: VectorStroke,
+  polygon: Array<{ x: number; y: number }>,
+): boolean {
+  if (polygon.length < 3 || stroke.points.length === 0) return false
+
+  if (stroke.kind === 'shape' && stroke.points.length >= 2) {
+    const p1 = stroke.points[0]
+    const p2 = stroke.points[stroke.points.length - 1]
+    const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 }
+    const samples = [p1, p2, mid]
+    const hits = samples.filter((pt) => pointInPolygon(pt.x, pt.y, polygon)).length
+    return hits >= 1
+  }
+
+  const pts = stroke.points
+  const step = Math.max(1, Math.floor(pts.length / 24))
+  let sampled = 0
+  let insideCount = 0
+  for (let i = 0; i < pts.length; i += step) {
+    sampled += 1
+    if (pointInPolygon(pts[i].x, pts[i].y, polygon)) {
+      insideCount += 1
+    }
+  }
+  return sampled > 0 && insideCount / sampled >= 0.5
+}
+
+function computeStrokesBounds(strokes: VectorStroke[]): WorldBounds | null {
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+
+  for (const stroke of strokes) {
+    const pad = Math.max(6, stroke.size * 0.8)
+    for (const pt of stroke.points) {
+      if (pt.x - pad < minX) minX = pt.x - pad
+      if (pt.y - pad < minY) minY = pt.y - pad
+      if (pt.x + pad > maxX) maxX = pt.x + pad
+      if (pt.y + pad > maxY) maxY = pt.y + pad
+    }
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null
+  return { minX, minY, maxX, maxY }
+}
+
+function renderStrokesToPngBase64(
+  strokes: VectorStroke[],
+  minSize?: { width: number; height: number },
+  margin = 40,
+): string | null {
+  const bounds = computeStrokesBounds(strokes)
+  if (!bounds) return null
+
+  const contentMinX = minSize ? Math.min(0, bounds.minX - margin) : bounds.minX - margin
+  const contentMinY = minSize ? Math.min(0, bounds.minY - margin) : bounds.minY - margin
+  const contentMaxX = minSize
+    ? Math.max(minSize.width, bounds.maxX + margin)
+    : bounds.maxX + margin
+  const contentMaxY = minSize
+    ? Math.max(minSize.height, bounds.maxY + margin)
+    : bounds.maxY + margin
+
+  const worldW = Math.max(1, contentMaxX - contentMinX)
+  const worldH = Math.max(1, contentMaxY - contentMinY)
+
+  const maxDim = 2048
+  const baseScale = Math.min(window.devicePixelRatio || 1, 2)
+  const scaleDown = Math.min(1, maxDim / Math.max(worldW, worldH))
+  const exportScale = Math.max(0.75, baseScale * scaleDown)
+
+  const offscreen = document.createElement('canvas')
+  offscreen.width = Math.max(1, Math.floor(worldW * exportScale))
+  offscreen.height = Math.max(1, Math.floor(worldH * exportScale))
+
+  const ctx = offscreen.getContext('2d')
+  if (!ctx) return null
+
+  ctx.setTransform(exportScale, 0, 0, exportScale, 0, 0)
+  ctx.fillStyle = CANVAS_BG_COLOR
+  ctx.fillRect(0, 0, worldW, worldH)
+
+  ctx.translate(-contentMinX, -contentMinY)
+  drawStrokeListLayered(ctx, strokes)
+
+  const dataUrl = offscreen.toDataURL('image/png')
+  const commaIndex = dataUrl.indexOf(',')
+  return commaIndex !== -1 ? dataUrl.slice(commaIndex + 1) : dataUrl
+}
+
 export const WhiteboardCanvas = forwardRef<
   WhiteboardCanvasHandle,
   WhiteboardCanvasProps
@@ -275,11 +653,13 @@ export const WhiteboardCanvas = forwardRef<
     tool,
     color,
     size,
+    shapeType = 'line',
     background,
     penOnly,
     wheelZoom = false,
     onHistoryChange,
     onStrokesChange,
+    onLassoAiAction,
     className = '',
   },
   ref,
@@ -292,7 +672,22 @@ export const WhiteboardCanvas = forwardRef<
   const redoStackRef = useRef<VectorStroke[][]>([])
   const activeStrokeRef = useRef<VectorStroke | null>(null)
 
-  // Camera state (kept in ref for 60fps drawing, synced to zoomPercent for UI pill)
+  // Lasso state
+  const lassoPathRef = useRef<Array<{ x: number; y: number }>>([])
+  const selectedIdsRef = useRef<Set<string>>(new Set())
+  const isDraggingSelectionRef = useRef(false)
+  const dragSelectionSnapshotRef = useRef<VectorStroke[] | null>(null)
+  const dragLastWorldRef = useRef<{ x: number; y: number } | null>(null)
+  const dragMovedRef = useRef(false)
+
+  const [selectionUi, setSelectionUi] = useState<{
+    ids: string[]
+    screenLeft: number
+    screenTop: number
+    screenWidth: number
+  } | null>(null)
+
+  // Camera state
   const cameraRef = useRef<CameraState>({ scale: 1, offsetX: 0, offsetY: 0 })
   const [zoomPercent, setZoomPercent] = useState(100)
   const [isViewMoved, setIsViewMoved] = useState(false)
@@ -317,6 +712,34 @@ export const WhiteboardCanvas = forwardRef<
   })
   const backgroundRef = useRef<WhiteboardBackground>(background)
 
+  const syncSelectionUi = useCallback(() => {
+    const ids = Array.from(selectedIdsRef.current)
+    if (ids.length === 0) {
+      setSelectionUi(null)
+      return
+    }
+    const selectedStrokes = strokesRef.current.filter(
+      (s) => s.id && selectedIdsRef.current.has(s.id),
+    )
+    const bounds = computeStrokesBounds(selectedStrokes)
+    if (!bounds) {
+      selectedIdsRef.current.clear()
+      setSelectionUi(null)
+      return
+    }
+    const cam = cameraRef.current
+    const screenLeft = bounds.minX * cam.scale + cam.offsetX
+    const screenTop = bounds.minY * cam.scale + cam.offsetY
+    const screenRight = bounds.maxX * cam.scale + cam.offsetX
+
+    setSelectionUi({
+      ids,
+      screenLeft,
+      screenTop,
+      screenWidth: Math.max(40, screenRight - screenLeft),
+    })
+  }, [])
+
   const syncCameraUi = useCallback(() => {
     const cam = cameraRef.current
     setZoomPercent(Math.round(cam.scale * 100))
@@ -325,7 +748,10 @@ export const WhiteboardCanvas = forwardRef<
         Math.abs(cam.offsetX) > 2 ||
         Math.abs(cam.offsetY) > 2,
     )
-  }, [])
+    if (selectedIdsRef.current.size > 0) {
+      syncSelectionUi()
+    }
+  }, [syncSelectionUi])
 
   const emitHistory = useCallback(() => {
     onHistoryChange?.({
@@ -359,16 +785,58 @@ export const WhiteboardCanvas = forwardRef<
     ctx.translate(cam.offsetX, cam.offsetY)
     ctx.scale(cam.scale, cam.scale)
 
-    for (const stroke of strokesRef.current) {
-      drawFreehandStroke(ctx, stroke)
+    drawStrokeListLayered(ctx, strokesRef.current, activeStrokeRef.current)
+
+    // Draw Lasso polygon in progress
+    if (lassoPathRef.current.length > 1) {
+      ctx.save()
+      ctx.strokeStyle = '#34D399'
+      ctx.fillStyle = 'rgba(52, 211, 153, 0.08)'
+      ctx.lineWidth = 1.75 / cam.scale
+      ctx.setLineDash([6 / cam.scale, 4 / cam.scale])
+      ctx.beginPath()
+      ctx.moveTo(lassoPathRef.current[0].x, lassoPathRef.current[0].y)
+      for (let i = 1; i < lassoPathRef.current.length; i += 1) {
+        ctx.lineTo(lassoPathRef.current[i].x, lassoPathRef.current[i].y)
+      }
+      ctx.closePath()
+      ctx.fill()
+      ctx.stroke()
+      ctx.restore()
     }
 
-    if (activeStrokeRef.current) {
-      drawFreehandStroke(ctx, activeStrokeRef.current)
+    // Draw dashed bounding box around selected strokes
+    if (selectedIdsRef.current.size > 0) {
+      const selectedStrokes = strokesRef.current.filter(
+        (s) => s.id && selectedIdsRef.current.has(s.id),
+      )
+      const bounds = computeStrokesBounds(selectedStrokes)
+      if (bounds) {
+        ctx.save()
+        ctx.strokeStyle = '#FBBF24'
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.05)'
+        ctx.lineWidth = 1.5 / cam.scale
+        ctx.setLineDash([6 / cam.scale, 4 / cam.scale])
+        const w = bounds.maxX - bounds.minX
+        const h = bounds.maxY - bounds.minY
+        ctx.fillRect(bounds.minX, bounds.minY, w, h)
+        ctx.strokeRect(bounds.minX, bounds.minY, w, h)
+        ctx.restore()
+      }
     }
 
     ctx.restore()
   }, [])
+
+  const clearSelection = useCallback(() => {
+    if (selectedIdsRef.current.size === 0 && lassoPathRef.current.length === 0) {
+      return
+    }
+    selectedIdsRef.current.clear()
+    lassoPathRef.current = []
+    setSelectionUi(null)
+    redraw()
+  }, [redraw])
 
   const resetView = useCallback(() => {
     cameraRef.current = { scale: 1, offsetX: 0, offsetY: 0 }
@@ -376,7 +844,6 @@ export const WhiteboardCanvas = forwardRef<
     redraw()
   }, [redraw, syncCameraUi])
 
-  // Keep refs updated
   useEffect(() => {
     backgroundRef.current = background
     redraw()
@@ -386,15 +853,22 @@ export const WhiteboardCanvas = forwardRef<
     wheelZoomRef.current = wheelZoom
   }, [wheelZoom])
 
+  // Clear selection when switching away from lasso tool
+  useEffect(() => {
+    if (tool !== 'lasso') {
+      clearSelection()
+    }
+  }, [tool, clearSelection])
+
   // Load page strokes whenever pageId changes
   useEffect(() => {
-    strokesRef.current = initialStrokes.map((s) => ({
-      ...s,
-      points: s.points.map((p) => ({ ...p })),
-    }))
+    strokesRef.current = normalizeStrokes(initialStrokes)
     undoStackRef.current = []
     redoStackRef.current = []
     activeStrokeRef.current = null
+    lassoPathRef.current = []
+    selectedIdsRef.current.clear()
+    setSelectionUi(null)
     drawPointerIdRef.current = null
     panPointerIdRef.current = null
     pinchSnapshotRef.current = null
@@ -402,11 +876,12 @@ export const WhiteboardCanvas = forwardRef<
     isErasingRef.current = false
     eraseSnapshotRef.current = null
     erasedAnythingRef.current = false
+    isDraggingSelectionRef.current = false
+    dragSelectionSnapshotRef.current = null
     cameraRef.current = { scale: 1, offsetX: 0, offsetY: 0 }
     syncCameraUi()
     redraw()
     emitHistory()
-    // Only reset when pageId switches
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageId])
 
@@ -450,14 +925,13 @@ export const WhiteboardCanvas = forwardRef<
     }
   }, [])
 
-  // Native non-passive wheel listener for smooth Ctrl+Wheel (or wheelZoom) zoom toward cursor
+  // Native non-passive wheel listener for smooth Ctrl+Wheel zoom toward cursor
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
 
     const handleWheel = (event: WheelEvent) => {
-      const shouldZoom =
-        event.ctrlKey || event.metaKey || wheelZoomRef.current
+      const shouldZoom = event.ctrlKey || event.metaKey || wheelZoomRef.current
       if (!shouldZoom) return
 
       event.preventDefault()
@@ -506,6 +980,9 @@ export const WhiteboardCanvas = forwardRef<
       canvas.style.height = `${height}px`
 
       redraw()
+      if (selectedIdsRef.current.size > 0) {
+        syncSelectionUi()
+      }
     }
 
     syncSize()
@@ -518,81 +995,40 @@ export const WhiteboardCanvas = forwardRef<
     return () => {
       observer.disconnect()
     }
-  }, [redraw])
+  }, [redraw, syncSelectionUi])
 
   useImperativeHandle(
     ref,
     () => ({
       exportPngBase64: () => {
-        if (strokesRef.current.length === 0) {
-          return null
-        }
-
-        // Compute full world bounding box across ALL strokes (independent of zoom/pan)
-        let minX = Infinity
-        let minY = Infinity
-        let maxX = -Infinity
-        let maxY = -Infinity
-
-        for (const stroke of strokesRef.current) {
-          const pad = stroke.size
-          for (const pt of stroke.points) {
-            if (pt.x - pad < minX) minX = pt.x - pad
-            if (pt.y - pad < minY) minY = pt.y - pad
-            if (pt.x + pad > maxX) maxX = pt.x + pad
-            if (pt.y + pad > maxY) maxY = pt.y + pad
-          }
-        }
-
-        if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
-          return null
-        }
-
-        const margin = 48
-        const viewW = Math.max(dimensionsRef.current.width, 640)
-        const viewH = Math.max(dimensionsRef.current.height, 420)
-
-        const contentMinX = Math.min(0, minX - margin)
-        const contentMinY = Math.min(0, minY - margin)
-        const contentMaxX = Math.max(viewW, maxX + margin)
-        const contentMaxY = Math.max(viewH, maxY + margin)
-
-        const worldW = Math.max(1, contentMaxX - contentMinX)
-        const worldH = Math.max(1, contentMaxY - contentMinY)
-
-        // Cap max output dimension to 2048px for crisp, fast Gemini Vision uploads
-        const maxDim = 2048
-        const baseScale = Math.min(window.devicePixelRatio || 1, 2)
-        const scaleDown = Math.min(1, maxDim / Math.max(worldW, worldH))
-        const exportScale = Math.max(0.5, baseScale * scaleDown)
-
-        const offscreen = document.createElement('canvas')
-        offscreen.width = Math.max(1, Math.floor(worldW * exportScale))
-        offscreen.height = Math.max(1, Math.floor(worldH * exportScale))
-
-        const ctx = offscreen.getContext('2d')
-        if (!ctx) return null
-
-        ctx.setTransform(exportScale, 0, 0, exportScale, 0, 0)
-        ctx.fillStyle = CANVAS_BG_COLOR
-        ctx.fillRect(0, 0, worldW, worldH)
-
-        ctx.translate(-contentMinX, -contentMinY)
-        for (const stroke of strokesRef.current) {
-          drawFreehandStroke(ctx, stroke)
-        }
-
-        const dataUrl = offscreen.toDataURL('image/png')
-        const commaIndex = dataUrl.indexOf(',')
-        return commaIndex !== -1 ? dataUrl.slice(commaIndex + 1) : dataUrl
+        if (strokesRef.current.length === 0) return null
+        return renderStrokesToPngBase64(
+          strokesRef.current,
+          {
+            width: Math.max(dimensionsRef.current.width, 640),
+            height: Math.max(dimensionsRef.current.height, 420),
+          },
+          48,
+        )
+      },
+      exportSelectionPngBase64: (selectedIds: string[]) => {
+        const idSet = new Set(selectedIds)
+        const subset = strokesRef.current.filter(
+          (s) => s.id && idSet.has(s.id),
+        )
+        if (subset.length === 0) return null
+        return renderStrokesToPngBase64(subset, undefined, 36)
       },
       getStrokes: () => [...strokesRef.current],
+      clearSelection,
       resetView,
       undo: () => {
         if (undoStackRef.current.length === 0) return
         const previous = undoStackRef.current.pop()!
         redoStackRef.current.push([...strokesRef.current])
         strokesRef.current = previous
+        selectedIdsRef.current.clear()
+        setSelectionUi(null)
         redraw()
         emitHistory()
         emitStrokes()
@@ -602,6 +1038,8 @@ export const WhiteboardCanvas = forwardRef<
         const next = redoStackRef.current.pop()!
         undoStackRef.current.push([...strokesRef.current])
         strokesRef.current = next
+        selectedIdsRef.current.clear()
+        setSelectionUi(null)
         redraw()
         emitHistory()
         emitStrokes()
@@ -612,13 +1050,62 @@ export const WhiteboardCanvas = forwardRef<
         redoStackRef.current = []
         strokesRef.current = []
         activeStrokeRef.current = null
+        selectedIdsRef.current.clear()
+        setSelectionUi(null)
         redraw()
         emitHistory()
         emitStrokes()
       },
     }),
-    [emitHistory, emitStrokes, redraw, resetView],
+    [clearSelection, emitHistory, emitStrokes, redraw, resetView],
   )
+
+  const handleDuplicateSelection = () => {
+    if (selectedIdsRef.current.size === 0) return
+    const offset = 28
+    const clones: VectorStroke[] = []
+    const newIds = new Set<string>()
+
+    for (const s of strokesRef.current) {
+      if (s.id && selectedIdsRef.current.has(s.id)) {
+        const newId = makeStrokeId()
+        newIds.add(newId)
+        clones.push({
+          ...s,
+          id: newId,
+          points: s.points.map((pt) => ({
+            ...pt,
+            x: pt.x + offset,
+            y: pt.y + offset,
+          })),
+        })
+      }
+    }
+
+    if (clones.length === 0) return
+    undoStackRef.current.push([...strokesRef.current])
+    redoStackRef.current = []
+    strokesRef.current = [...strokesRef.current, ...clones]
+    selectedIdsRef.current = newIds
+    redraw()
+    syncSelectionUi()
+    emitHistory()
+    emitStrokes()
+  }
+
+  const handleDeleteSelection = () => {
+    if (selectedIdsRef.current.size === 0) return
+    undoStackRef.current.push([...strokesRef.current])
+    redoStackRef.current = []
+    strokesRef.current = strokesRef.current.filter(
+      (s) => !s.id || !selectedIdsRef.current.has(s.id),
+    )
+    selectedIdsRef.current.clear()
+    setSelectionUi(null)
+    redraw()
+    emitHistory()
+    emitStrokes()
+  }
 
   const getScreenPoint = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = canvasRef.current!.getBoundingClientRect()
@@ -643,7 +1130,17 @@ export const WhiteboardCanvas = forwardRef<
 
   const cancelInProgressDraw = () => {
     activeStrokeRef.current = null
+    lassoPathRef.current = []
     drawPointerIdRef.current = null
+    if (isDraggingSelectionRef.current) {
+      if (dragSelectionSnapshotRef.current && dragMovedRef.current) {
+        strokesRef.current = dragSelectionSnapshotRef.current
+      }
+      isDraggingSelectionRef.current = false
+      dragSelectionSnapshotRef.current = null
+      dragLastWorldRef.current = null
+      dragMovedRef.current = false
+    }
     if (isErasingRef.current) {
       if (eraseSnapshotRef.current && erasedAnythingRef.current) {
         strokesRef.current = eraseSnapshotRef.current
@@ -705,7 +1202,6 @@ export const WhiteboardCanvas = forwardRef<
       pointerType: event.pointerType,
     })
 
-    // 2 simultaneous pointers -> pinch-to-zoom + pan (cancel any in-progress stroke)
     if (activePointersRef.current.size === 2) {
       startPinchIfTwoPointers()
       return
@@ -716,10 +1212,8 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
-    // Middle mouse button or Space + mouse drag -> pan
     const isMiddleMouse = event.pointerType === 'mouse' && event.button === 1
     const isSpacePan = event.pointerType === 'mouse' && spacePressedRef.current
-    // Pen-only mode: 1 finger touch pans the sheet, while pen draws!
     const isTouchPanInPenOnly = penOnly && event.pointerType === 'touch'
 
     if (isMiddleMouse || isSpacePan || isTouchPanInPenOnly) {
@@ -728,7 +1222,6 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
-    // In pen-only mode, ignore non-pen mouse clicks for drawing
     if (penOnly && event.pointerType !== 'pen') {
       return
     }
@@ -746,7 +1239,69 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
+    if (tool === 'lasso') {
+      // Check if clicking inside current selection bounding box -> drag to move
+      if (selectedIdsRef.current.size > 0) {
+        const selectedStrokes = strokesRef.current.filter(
+          (s) => s.id && selectedIdsRef.current.has(s.id),
+        )
+        const bounds = computeStrokesBounds(selectedStrokes)
+        if (
+          bounds &&
+          worldPt.x >= bounds.minX &&
+          worldPt.x <= bounds.maxX &&
+          worldPt.y >= bounds.minY &&
+          worldPt.y <= bounds.maxY
+        ) {
+          isDraggingSelectionRef.current = true
+          dragSelectionSnapshotRef.current = strokesRef.current.map((s) => ({
+            ...s,
+            points: s.points.map((p) => ({ ...p })),
+          }))
+          dragLastWorldRef.current = { x: worldPt.x, y: worldPt.y }
+          dragMovedRef.current = false
+          return
+        }
+      }
+
+      // Otherwise start a new lasso polygon
+      selectedIdsRef.current.clear()
+      setSelectionUi(null)
+      lassoPathRef.current = [{ x: worldPt.x, y: worldPt.y }]
+      redraw()
+      return
+    }
+
+    if (tool === 'shape') {
+      activeStrokeRef.current = {
+        id: makeStrokeId(),
+        kind: 'shape',
+        shapeType,
+        points: [worldPt, worldPt],
+        color,
+        size,
+      }
+      redraw()
+      return
+    }
+
+    if (tool === 'highlighter') {
+      activeStrokeRef.current = {
+        id: makeStrokeId(),
+        kind: 'highlighter',
+        opacity: 0.35,
+        points: [worldPt],
+        color,
+        size: Math.max(18, size * 3.2),
+      }
+      redraw()
+      return
+    }
+
+    // Default: pen
     activeStrokeRef.current = {
+      id: makeStrokeId(),
+      kind: 'pen',
       points: [worldPt],
       color,
       size,
@@ -765,7 +1320,6 @@ export const WhiteboardCanvas = forwardRef<
       pointerType: event.pointerType,
     })
 
-    // Pinch-to-zoom + pan with 2 pointers
     if (activePointersRef.current.size === 2 && pinchSnapshotRef.current) {
       const [p1, p2] = Array.from(activePointersRef.current.values())
       const midX = (p1.x + p2.x) / 2
@@ -787,7 +1341,6 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
-    // Single-pointer pan
     if (panPointerIdRef.current === event.pointerId && lastPanPosRef.current) {
       const dx = screenPos.x - lastPanPosRef.current.x
       const dy = screenPos.y - lastPanPosRef.current.y
@@ -803,7 +1356,6 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
-    // Drawing / Erasing
     if (drawPointerIdRef.current !== event.pointerId) return
     if (penOnly && event.pointerType !== 'pen') return
 
@@ -816,7 +1368,44 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
+    if (isDraggingSelectionRef.current && dragLastWorldRef.current) {
+      const dx = worldPt.x - dragLastWorldRef.current.x
+      const dy = worldPt.y - dragLastWorldRef.current.y
+      dragLastWorldRef.current = { x: worldPt.x, y: worldPt.y }
+      if (Math.abs(dx) > 0.1 || Math.abs(dy) > 0.1) {
+        dragMovedRef.current = true
+      }
+
+      strokesRef.current = strokesRef.current.map((s) => {
+        if (!s.id || !selectedIdsRef.current.has(s.id)) return s
+        return {
+          ...s,
+          points: s.points.map((pt) => ({
+            ...pt,
+            x: pt.x + dx,
+            y: pt.y + dy,
+          })),
+        }
+      })
+      redraw()
+      syncSelectionUi()
+      return
+    }
+
+    if (tool === 'lasso' && lassoPathRef.current.length > 0) {
+      lassoPathRef.current.push({ x: worldPt.x, y: worldPt.y })
+      redraw()
+      return
+    }
+
     if (!activeStrokeRef.current) return
+
+    if (activeStrokeRef.current.kind === 'shape') {
+      activeStrokeRef.current.points[1] = worldPt
+      redraw()
+      return
+    }
+
     activeStrokeRef.current.points.push(worldPt)
     redraw()
   }
@@ -858,6 +1447,41 @@ export const WhiteboardCanvas = forwardRef<
       return
     }
 
+    if (isDraggingSelectionRef.current) {
+      isDraggingSelectionRef.current = false
+      if (dragMovedRef.current && dragSelectionSnapshotRef.current) {
+        undoStackRef.current.push(dragSelectionSnapshotRef.current)
+        redoStackRef.current = []
+        emitHistory()
+        emitStrokes()
+      }
+      dragSelectionSnapshotRef.current = null
+      dragLastWorldRef.current = null
+      dragMovedRef.current = false
+      return
+    }
+
+    if (tool === 'lasso' && lassoPathRef.current.length > 0) {
+      const polygon = lassoPathRef.current
+      lassoPathRef.current = []
+
+      if (polygon.length >= 3) {
+        const nextSelected = new Set<string>()
+        for (const stroke of strokesRef.current) {
+          if (stroke.id && isStrokeInLasso(stroke, polygon)) {
+            nextSelected.add(stroke.id)
+          }
+        }
+        selectedIdsRef.current = nextSelected
+      } else {
+        selectedIdsRef.current.clear()
+      }
+
+      redraw()
+      syncSelectionUi()
+      return
+    }
+
     if (activeStrokeRef.current) {
       undoStackRef.current.push([...strokesRef.current])
       redoStackRef.current = []
@@ -873,7 +1497,20 @@ export const WhiteboardCanvas = forwardRef<
     ? 'cursor-grab active:cursor-grabbing'
     : tool === 'eraser'
       ? 'cursor-cell'
-      : 'cursor-crosshair'
+      : tool === 'lasso'
+        ? 'cursor-default'
+        : 'cursor-crosshair'
+
+  const toolbarTop = selectionUi
+    ? Math.max(8, selectionUi.screenTop - 48)
+    : 0
+  const toolbarLeft = selectionUi
+    ? clamp(
+        selectionUi.screenLeft + selectionUi.screenWidth / 2,
+        150,
+        Math.max(150, dimensionsRef.current.width - 150),
+      )
+    : 0
 
   return (
     <div
@@ -888,6 +1525,72 @@ export const WhiteboardCanvas = forwardRef<
         onPointerCancel={finishPointerInteraction}
         className={`block h-full w-full touch-none select-none ${cursorClass}`}
       />
+
+      {/* Mini-barre flottante au-dessus de la sélection Lasso */}
+      {selectionUi && (
+        <div
+          style={{
+            top: `${toolbarTop}px`,
+            left: `${toolbarLeft}px`,
+          }}
+          className="pointer-events-auto absolute z-20 flex -translate-x-1/2 items-center gap-1 rounded-xl border border-amber-400/35 bg-[#0E1420]/95 px-2 py-1.5 shadow-xl backdrop-blur-md"
+        >
+          <button
+            type="button"
+            title="Dupliquer la sélection"
+            onClick={handleDuplicateSelection}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:bg-white/10"
+          >
+            <Copy className="h-3.5 w-3.5 text-slate-300" />
+            <span className="hidden sm:inline">Dupliquer</span>
+          </button>
+
+          <button
+            type="button"
+            title="Supprimer la sélection"
+            onClick={handleDeleteSelection}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/15"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+
+          {onLassoAiAction && (
+            <>
+              <span className="mx-0.5 h-4 w-px bg-white/15" />
+
+              <button
+                type="button"
+                title="Vérifier ce calcul avec Gemini Vision"
+                onClick={() => onLassoAiAction('verify', selectionUi.ids)}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/25"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>Vérifier</span>
+              </button>
+
+              <button
+                type="button"
+                title="Expliquer cette étape"
+                onClick={() => onLassoAiAction('explain', selectionUi.ids)}
+                className="inline-flex items-center gap-1 rounded-lg bg-sky-500/15 px-2 py-1 text-[11px] font-medium text-sky-300 transition-colors hover:bg-sky-500/25"
+              >
+                <HelpCircle className="h-3.5 w-3.5" />
+                <span>Expliquer</span>
+              </button>
+
+              <button
+                type="button"
+                title="Convertir en LaTeX"
+                onClick={() => onLassoAiAction('latex', selectionUi.ids)}
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-400/15 px-2 py-1 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-400/25"
+              >
+                <Sigma className="h-3.5 w-3.5" />
+                <span>LaTeX</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Indicateur discret de zoom + reset vue */}
       <div className="pointer-events-auto absolute right-3 bottom-3 z-10 flex items-center gap-1 rounded-xl border border-white/10 bg-[#0E1420]/90 px-2 py-1 text-[11px] text-slate-300 shadow-sm backdrop-blur-sm">

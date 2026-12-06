@@ -6,7 +6,14 @@ export interface StrokePoint {
   pressure: number
 }
 
+export type StrokeKind = 'pen' | 'highlighter' | 'shape'
+export type ShapeKind = 'line' | 'arrow' | 'rect' | 'circle' | 'axes'
+
 export interface VectorStroke {
+  id?: string
+  kind?: StrokeKind
+  shapeType?: ShapeKind
+  opacity?: number
   points: StrokePoint[]
   color: string
   size: number
