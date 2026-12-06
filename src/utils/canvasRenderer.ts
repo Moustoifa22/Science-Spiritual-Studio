@@ -407,10 +407,18 @@ export interface RenderedPageResult {
   dataUrl: string
   width: number
   height: number
+  format: 'PNG' | 'JPEG'
+}
+
+export interface RenderPageOptions {
+  format?: 'png' | 'jpeg'
+  maxDimension?: number
+  targetScale?: number
 }
 
 export async function renderAtelierPageToDataUrl(
   page: AtelierPage,
+  options: RenderPageOptions = {},
 ): Promise<RenderedPageResult> {
   const images = page.images ?? []
   const strokes = page.strokes ?? []
@@ -420,8 +428,9 @@ export async function renderAtelierPageToDataUrl(
   const worldW = Math.max(1, bounds.maxX - bounds.minX)
   const worldH = Math.max(1, bounds.maxY - bounds.minY)
 
-  const maxDim = 2200
-  const scale = Math.min(2, maxDim / Math.max(worldW, worldH))
+  const maxDim = options.maxDimension ?? 3200
+  const desiredScale = options.targetScale ?? 3
+  const scale = Math.min(desiredScale, maxDim / Math.max(worldW, worldH))
 
   const canvas = document.createElement('canvas')
   canvas.width = Math.max(1, Math.round(worldW * scale))
@@ -432,6 +441,8 @@ export async function renderAtelierPageToDataUrl(
     throw new Error('Impossible de créer le contexte de rendu 2D.')
   }
 
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
   ctx.setTransform(scale, 0, 0, scale, 0, 0)
   ctx.translate(-bounds.minX, -bounds.minY)
 
@@ -474,7 +485,10 @@ export async function renderAtelierPageToDataUrl(
     }
   }
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.9)
+  const usePng = (options.format ?? 'png') === 'png'
+  const dataUrl = usePng
+    ? canvas.toDataURL('image/png')
+    : canvas.toDataURL('image/jpeg', 0.96)
   const finalW = canvas.width
   const finalH = canvas.height
 
@@ -486,5 +500,6 @@ export async function renderAtelierPageToDataUrl(
     dataUrl,
     width: finalW,
     height: finalH,
+    format: usePng ? 'PNG' : 'JPEG',
   }
 }

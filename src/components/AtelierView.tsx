@@ -71,7 +71,11 @@ import {
   getApiKey,
   type VisionActionMode,
 } from '../services/geminiService'
-import { exportPagesToPdf, importPdfToPages } from '../services/pdfService'
+import {
+  exportPagesToImages,
+  exportPagesToPdf,
+  importPdfToPages,
+} from '../services/pdfService'
 import {
   ColorSlotsControl,
   loadSavedPalette,
@@ -764,6 +768,39 @@ export function AtelierView({
     }
   }
 
+  const handleExportImages = async (scope: 'current' | 'notebook') => {
+    setIsPdfMenuOpen(false)
+    if (!activePage || !activeNotebook) return
+
+    setAnalysisError(null)
+    setPdfStatus('Génération des images HD…')
+    try {
+      await flushPendingSave()
+      const freshPages = await listPages(activeNotebook.id)
+      const targetPages =
+        scope === 'current'
+          ? freshPages.filter((p) => p.id === activePage.id)
+          : freshPages
+
+      if (targetPages.length === 0) return
+
+      const startNumber = scope === 'current' ? activePageIndex + 1 : 1
+      await exportPagesToImages(
+        activeNotebook.title,
+        targetPages,
+        startNumber,
+        (cur, total) => {
+          setPdfStatus(`Exportation PNG HD : page ${cur} / ${total}…`)
+        },
+      )
+    } catch (err) {
+      console.error('[Tafakkur Lab] Erreur export image:', err)
+      setAnalysisError("Erreur lors de l'exportation en image PNG.")
+    } finally {
+      setPdfStatus(null)
+    }
+  }
+
   const runVisionAnalysis = async (options: {
     imageBase64: string
     mimeType: string
@@ -1207,8 +1244,8 @@ export function AtelierView({
           {!compact && (
             <button
               type="button"
-              title="Effacer toute la page"
-              aria-label="Effacer tout"
+              title="Effacer les annotations (conserve les pages PDF et photos)"
+              aria-label="Effacer les annotations"
               disabled={historyState.isEmpty}
               onClick={() => whiteboardRef.current?.clear()}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-rose-500/15 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-35"
@@ -1743,7 +1780,7 @@ export function AtelierView({
                   </button>
 
                   <p className="mt-1.5 border-t border-white/10 px-2 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                    Exporter en PDF
+                    Exporter en PDF (HD)
                   </p>
                   <button
                     type="button"
@@ -1760,6 +1797,26 @@ export function AtelierView({
                   >
                     <FileDown className="h-3.5 w-3.5 text-emerald-300" />
                     <span>Tout le cahier ({pages.length} p.)</span>
+                  </button>
+
+                  <p className="mt-1.5 border-t border-white/10 px-2 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                    Exporter en Image (PNG HD)
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportImages('current')}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/5"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5 text-sky-300" />
+                    <span>Page actuelle (.png)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportImages('notebook')}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs text-slate-200 transition-colors hover:bg-white/5"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5 text-violet-300" />
+                    <span>Toutes les pages ({pages.length} .png)</span>
                   </button>
                 </div>
               )}

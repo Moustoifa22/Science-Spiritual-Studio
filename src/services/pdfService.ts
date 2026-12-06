@@ -25,7 +25,7 @@ export async function importPdfToPages(
   const totalPages = pdf.numPages
   const results: ImportedPdfPage[] = []
 
-  const renderScale = 1.75
+  const renderScale = 2.25
 
   for (let pageNum = 1; pageNum <= totalPages; pageNum += 1) {
     onProgress?.(pageNum, totalPages)
@@ -54,7 +54,7 @@ export async function importPdfToPages(
       canvas,
     }).promise
 
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.85)
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
     const width = canvas.width
     const height = canvas.height
 
@@ -89,11 +89,15 @@ export async function exportPagesToPdf(
 
   for (let i = 0; i < pages.length; i += 1) {
     onProgress?.(i + 1, pages.length)
-    const rendered = await renderAtelierPageToDataUrl(pages[i])
+    const rendered = await renderAtelierPageToDataUrl(pages[i], {
+      format: 'png',
+      targetScale: 3,
+      maxDimension: 3200,
+    })
     const isLandscape = rendered.width > rendered.height
     const orientation: 'l' | 'p' = isLandscape ? 'l' : 'p'
 
-    // Use pixel-proportional points (A4-friendly scale)
+    // Use A4-proportional dimensions in mm
     const pageW = isLandscape ? 297 : 210
     const pageH = isLandscape ? 210 : 297
 
@@ -108,7 +112,7 @@ export async function exportPagesToPdf(
       doc.addPage([pageW, pageH], orientation)
     }
 
-    // Fit image proportionally centered inside page
+    // Fit image proportionally centered inside page without distortion
     const imgRatio = rendered.width / Math.max(1, rendered.height)
     const pageRatio = pageW / pageH
     let drawW = pageW
@@ -128,17 +132,56 @@ export async function exportPagesToPdf(
 
     doc.addImage(
       rendered.dataUrl,
-      'JPEG',
+      rendered.format,
       offsetX,
       offsetY,
       drawW,
       drawH,
       undefined,
-      'FAST',
+      'SLOW',
     )
   }
 
   if (doc) {
     doc.save(`${sanitizeFileName(notebookTitle)}.pdf`)
+  }
+}
+
+function triggerDataUrlDownload(dataUrl: string, fileName: string): void {
+  const link = document.createElement('a')
+  link.href = dataUrl
+  link.download = fileName
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+}
+
+export async function exportPagesToImages(
+  notebookTitle: string,
+  pages: AtelierPage[],
+  startPageNumber = 1,
+  onProgress?: (current: number, total: number) => void,
+): Promise<void> {
+  if (pages.length === 0) return
+  const baseName = sanitizeFileName(notebookTitle)
+
+  for (let i = 0; i < pages.length; i += 1) {
+    onProgress?.(i + 1, pages.length)
+    const rendered = await renderAtelierPageToDataUrl(pages[i], {
+      format: 'png',
+      targetScale: 3,
+      maxDimension: 3200,
+    })
+    const pageLabel = startPageNumber + i
+    const fileName =
+      pages.length === 1
+        ? `${baseName}_Page_${pageLabel}.png`
+        : `${baseName}_Page_${String(pageLabel).padStart(2, '0')}.png`
+
+    triggerDataUrlDownload(rendered.dataUrl, fileName)
+
+    if (i < pages.length - 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 180))
+    }
   }
 }

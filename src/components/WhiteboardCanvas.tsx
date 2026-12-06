@@ -1585,25 +1585,16 @@ export const WhiteboardCanvas = forwardRef<
         emitStrokes()
       },
       clear: () => {
-        if (strokesRef.current.length === 0 && imagesRef.current.length === 0) {
+        if (strokesRef.current.length === 0) {
           return
         }
-        if (strokesRef.current.length > 0) {
-          undoStackRef.current.push([...strokesRef.current])
-          redoStackRef.current = []
-          strokesRef.current = []
-          emitStrokes()
-        }
-        if (imagesRef.current.length > 0) {
-          imagesRef.current = []
-          imageCacheRef.current.clear()
-          emitImages()
-        }
+        undoStackRef.current.push([...strokesRef.current])
+        redoStackRef.current = []
+        strokesRef.current = []
+        emitStrokes()
         activeStrokeRef.current = null
         selectedIdsRef.current.clear()
-        selectedImageIdRef.current = null
         setSelectionUi(null)
-        setSelectedImageUi(null)
         redraw()
         emitHistory()
       },
@@ -1654,6 +1645,8 @@ export const WhiteboardCanvas = forwardRef<
   const handleDeleteImage = () => {
     const imgId = selectedImageIdRef.current
     if (!imgId) return
+    const target = imagesRef.current.find((img) => img.id === imgId)
+    if (target?.locked) return
     imagesRef.current = imagesRef.current.filter((img) => img.id !== imgId)
     imageCacheRef.current.delete(imgId)
     selectedImageIdRef.current = null
@@ -2808,14 +2801,16 @@ export const WhiteboardCanvas = forwardRef<
             <Copy className="h-3.5 w-3.5" />
           </button>
 
-          <button
-            type="button"
-            title="Supprimer l'image"
-            onClick={handleDeleteImage}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/15"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
+          {!selectedImageUi.locked && (
+            <button
+              type="button"
+              title="Supprimer l'image"
+              onClick={handleDeleteImage}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/15"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           {onAnalyzeImageRegion && (
             <>
@@ -2860,18 +2855,18 @@ export const WhiteboardCanvas = forwardRef<
         </div>
       )}
 
-      {/* Indicateur discret de zoom + reset vue */}
+      {/* Indicateur discret de zoom + recentrer vue */}
       <div className="pointer-events-auto absolute right-3 bottom-3 z-10 flex items-center gap-1 rounded-xl border border-white/10 bg-[#0E1420]/90 px-2 py-1 text-[11px] text-slate-300 shadow-sm backdrop-blur-sm">
         <span className="min-w-[3.2ch] text-center font-mono">{zoomPercent}%</span>
         {isViewMoved && (
           <button
             type="button"
             onClick={resetView}
-            title="Réinitialiser la vue (100%)"
-            className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/15"
+            title="Recentrer la feuille (100%)"
+            className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/25"
           >
             <RotateCcw className="h-3 w-3" />
-            Reset
+            Recentrer
           </button>
         )}
       </div>
