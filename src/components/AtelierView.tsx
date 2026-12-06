@@ -114,6 +114,7 @@ import {
 import { ColorSlotsControl, loadSavedPalette, persistPalette, StrokeSizeControl } from './AtelierColorPalette'
 import { FullscreenSplitPane } from './FullscreenSplitPane'
 import { MathMarkdown } from './MathMarkdown'
+import { NumWorksCalculator } from './NumWorksCalculator'
 import { PageThumbnailsModal } from './PageThumbnailsModal'
 import { PythonLabDrawer } from './PythonLabDrawer'
 import {
@@ -256,6 +257,7 @@ export function AtelierView({
   const [isFloatingToolbarCollapsed, setIsFloatingToolbarCollapsed] = useState(false)
   const [isMentorDrawerOpen, setIsMentorDrawerOpen] = useState(false)
   const [isPythonLabOpen, setIsPythonLabOpen] = useState(false)
+  const [isNumWorksOpen, setIsNumWorksOpen] = useState(false)
   const [isShapeMenuOpen, setIsShapeMenuOpen] = useState(false)
   const [isEraserMenuOpen, setIsEraserMenuOpen] = useState(false)
   const [isPaperMenuOpen, setIsPaperMenuOpen] = useState(false)
@@ -2436,7 +2438,7 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
           </button>
 
           {isPaperMenuOpen && (
-            <div className="absolute top-10 right-0 z-50 w-64 rounded-2xl border border-white/15 bg-[#0E1420] p-3 shadow-2xl backdrop-blur-md sm:left-0 sm:right-auto">
+            <div className="fixed top-20 left-1/2 z-[65] max-h-[76dvh] w-[min(92vw,280px)] -translate-x-1/2 overflow-y-auto rounded-2xl border border-white/15 bg-[#0E1420] p-3 shadow-2xl backdrop-blur-md">
               <p className="mb-2 text-[11px] font-medium text-slate-400">
                 Motif de la page
               </p>
@@ -2741,6 +2743,21 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
                   <span className="hidden sm:inline">Labo Python</span>
                 </button>
 
+                {/* Calculatrice NumWorks virtuelle */}
+                <button
+                  type="button"
+                  onClick={() => setIsNumWorksOpen((prev) => !prev)}
+                  title="Ouvrir la calculatrice NumWorks flottante (0 token)"
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                    isNumWorksOpen
+                      ? 'border-[#FFB734]/60 bg-[#FFB734]/20 text-[#FFD07A]'
+                      : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-[#FFB734]/45 hover:text-[#FFD07A]'
+                  }`}
+                >
+                  <span aria-hidden="true">🧮</span>
+                  <span className="hidden sm:inline">NumWorks</span>
+                </button>
+
                 {/* Mode Feuille Blanche (quand lié à une fiche) */}
                 {usingChallenge && activeSession && (
                   <button
@@ -2876,6 +2893,20 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
             </aside>
           )}
         </div>
+
+        {isNumWorksOpen && (
+          <NumWorksCalculator
+            onClose={() => setIsNumWorksOpen(false)}
+            onOpenPythonLab={() => {
+              setIsPythonLabOpen(true)
+              setIsMentorDrawerOpen(false)
+            }}
+            onInsertGraphImage={(img) => {
+              whiteboardRef.current?.insertImage(img)
+              setTool('lasso')
+            }}
+          />
+        )}
 
         {isPythonLabOpen && (
           <PythonLabDrawer
@@ -3082,6 +3113,20 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
             >
               <span aria-hidden="true">🐍</span>
               <span>Labo Python</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsNumWorksOpen((prev) => !prev)}
+              title="Calculatrice NumWorks flottante (0 token)"
+              className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                isNumWorksOpen
+                  ? 'border-[#FFB734]/60 bg-[#FFB734]/20 text-[#FFD07A]'
+                  : 'border-white/10 bg-[#0B0F17] text-slate-200 hover:border-[#FFB734]/45 hover:text-[#FFD07A]'
+              }`}
+            >
+              <span aria-hidden="true">🧮</span>
+              <span>NumWorks</span>
             </button>
 
             <button
@@ -3650,6 +3695,20 @@ Si une image de la feuille est jointe, lis attentivement ce qui est écrit ou tr
           {renderMentorPanelContent()}
         </section>
       </div>
+
+      {isNumWorksOpen && (
+        <NumWorksCalculator
+          onClose={() => setIsNumWorksOpen(false)}
+          onOpenPythonLab={() => {
+            setIsPythonLabOpen(true)
+            setIsMentorDrawerOpen(false)
+          }}
+          onInsertGraphImage={(img) => {
+            whiteboardRef.current?.insertImage(img)
+            setTool('lasso')
+          }}
+        />
+      )}
 
       {isPythonLabOpen && (
         <PythonLabDrawer
