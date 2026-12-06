@@ -6,6 +6,8 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
+  Hand,
+  Headphones,
   Loader2,
   Mic,
   MicOff,
@@ -14,6 +16,7 @@ import {
   Radio,
   Sparkles,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react'
 import {
@@ -90,6 +93,7 @@ export function LiveMentorDock({
     isAiSpeaking,
     micLevel,
     mode,
+    echoGuardEnabled,
     shareCanvasAuto,
     hasCanvasProvider,
     lastSnapshotAt,
@@ -98,9 +102,11 @@ export function LiveMentorDock({
     closeDock,
     setIsExpanded,
     setMode,
+    setEchoGuardEnabled,
     setShareCanvasAuto,
     connect,
     disconnect,
+    interruptAi,
     toggleMute,
     clearTranscript,
     sendCanvasSnapshotNow,
@@ -231,6 +237,18 @@ export function LiveMentorDock({
 
         {isConnected && (
           <>
+            {isAiSpeaking && (
+              <button
+                type="button"
+                onClick={interruptAi}
+                title="Interrompre le Mentor et reprendre la parole"
+                className="inline-flex h-7 items-center gap-1 rounded-full border border-amber-400/40 bg-amber-400/20 px-2.5 text-[11px] font-semibold text-amber-200 transition-colors hover:bg-amber-400/30"
+              >
+                <Hand className="h-3 w-3" />
+                <span>Stop</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={toggleMute}
@@ -296,18 +314,32 @@ export function LiveMentorDock({
           <div>
             <div className="flex items-center gap-2">
               <p className="text-xs font-semibold text-slate-100">Mentor Live</p>
-              <AudioWaveBars
-                level={micLevel}
-                isAiSpeaking={isAiSpeaking}
-                active={isConnected && !isMuted}
-              />
+              <button
+                type="button"
+                disabled={!isAiSpeaking}
+                onClick={interruptAi}
+                title={
+                  isAiSpeaking
+                    ? 'Cliquer pour interrompre le Mentor'
+                    : 'Niveau audio'
+                }
+                className={isAiSpeaking ? 'cursor-pointer' : 'cursor-default'}
+              >
+                <AudioWaveBars
+                  level={micLevel}
+                  isAiSpeaking={isAiSpeaking}
+                  active={isConnected && !isMuted}
+                />
+              </button>
             </div>
             <p className="text-[10px] text-slate-400">
               {isConnecting
                 ? 'Connexion WebSocket…'
                 : isConnected
                   ? isAiSpeaking
-                    ? 'Le Mentor parle (coupez la parole pour interrompre)'
+                    ? echoGuardEnabled
+                      ? 'Le Mentor parle (micro verrouillé anti-écho)'
+                      : 'Le Mentor parle (coupez la parole à la voix)'
                     : isMuted
                       ? 'Micro en sourdine'
                       : 'À l’écoute…'
@@ -410,6 +442,48 @@ export function LiveMentorDock({
               </button>
             </>
           )}
+        </div>
+
+        {/* Bouton Interrompre immédiat quand l'IA parle (indispensable en mode Haut-parleur) */}
+        {isConnected && isAiSpeaking && (
+          <button
+            type="button"
+            onClick={interruptAi}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-amber-400/40 bg-amber-400/15 px-3 py-2 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-400/25"
+          >
+            <Hand className="h-3.5 w-3.5" />
+            <span>Interrompre et parler</span>
+          </button>
+        )}
+
+        {/* Toggle Haut-parleur (Anti-écho) ↔ Casque */}
+        <div className="grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-[#0B0F17]/80 p-1">
+          <button
+            type="button"
+            onClick={() => setEchoGuardEnabled(true)}
+            title="Verrouille le micro pendant que le Mentor parle (+450 ms) pour éviter l'écho"
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+              echoGuardEnabled
+                ? 'bg-emerald-500/20 text-emerald-200'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Volume2 className="h-3.5 w-3.5" />
+            <span>Haut-parleur (Anti-écho)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setEchoGuardEnabled(false)}
+            title="Micro ouvert en continu pour couper la parole à la voix avec des écouteurs"
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+              !echoGuardEnabled
+                ? 'bg-sky-500/20 text-sky-200'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Headphones className="h-3.5 w-3.5" />
+            <span>Casque</span>
+          </button>
         </div>
 
         {/* Vision intelligente de la feuille de l'Atelier */}

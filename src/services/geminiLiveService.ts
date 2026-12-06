@@ -2,7 +2,26 @@ import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@go
 import { getApiKey } from './geminiService'
 
 const LIVE_MODEL_STORAGE_KEY = 'tafakkur_gemini_live_model_v1'
+const ECHO_GUARD_STORAGE_KEY = 'tafakkur_live_echo_guard_v1'
 export const DEFAULT_LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025'
+
+export function getEchoGuardEnabled(): boolean {
+  try {
+    const saved = window.localStorage.getItem(ECHO_GUARD_STORAGE_KEY)
+    if (saved === null) return true // Activé par défaut (mode Haut-parleur)
+    return saved !== 'false'
+  } catch {
+    return true
+  }
+}
+
+export function saveEchoGuardEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(ECHO_GUARD_STORAGE_KEY, enabled ? 'true' : 'false')
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export const LIVE_MODEL_SUGGESTIONS = [
   'gemini-2.5-flash-native-audio-preview-12-2025',
@@ -242,6 +261,8 @@ export class GeminiLiveClient {
   private playbackCtx: AudioContext | null = null
   private activeSources = new Set<AudioBufferSourceNode>()
   private nextPlayTime = 0
+  private echoTailUntil = 0
+  private echoGuardEnabled = getEchoGuardEnabled()
   private muted = false
   private isClosing = false
   private callbacks: LiveSessionCallbacks = {}
@@ -251,6 +272,27 @@ export class GeminiLiveClient {
     if (muted) {
       this.callbacks.onMicLevel?.(0)
     }
+  }
+
+  public setEchoGuardEnabled(enabled: boolean): void {
+    this.echoGuardEnabled = enabled
+    saveEchoGuardEnabled(enabled)
+    if (!enabled) {
+      this.echoTailUntil = 0
+    }
+  }
+
+  public interruptAi(): void {
+    this.stopPlayback()
+    this.echoTailUntil = 0
+  }
+
+  private isPlaybackOrCooldownActive(): boolean {
+    if (this.activeSources.size > 0) return true
+    if (this.playbackCtx && this.playbackCtx.currentTime < this.nextPlayTime) {
+      return true
+    }
+    return performance.now() < this.echoTailUntil
   }
 
   public isConnected(): boolean {
@@ -507,11 +549,15 @@ export class GeminiLiveClient {
 
       this.workletNode.port.onmessage = (evt: MessageEvent) => {
         const data = evt.data as { pcm?: ArrayBuffer; rms?: number }
+        const blockedByEchoGuard =
+          this.echoGuardEnabled && this.isPlaybackOrCooldownActive()
+
         if (typeof data.rms === 'number') {
-          const normalized = this.muted ? 0 : Math.min(1, data.rms * 5.5)
+          const normalized =
+            this.muted || blockedByEchoGuard ? 0 : Math.min(1, data.rms * 5.5)
           this.callbacks.onMicLevel?.(normalized)
         }
-        if (data.pcm && !this.muted && this.session) {
+        if (data.pcm && !this.muted && !blockedByEchoGuard && this.session) {
           const base64 = arrayBufferToBase64(data.pcm)
           try {
             this.session.sendRealtimeInput({
@@ -652,6 +698,8 @@ export class GeminiLiveClient {
     source.onended = () => {
       this.activeSources.delete(source)
       if (this.activeSources.size === 0) {
+        // 450 ms acoustic echo cooldown before reopening mic in speaker mode
+        this.echoTailUntil = performance.now() + 450
         this.callbacks.onAiSpeakingChange?.(false)
       }
     }

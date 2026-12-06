@@ -7,7 +7,11 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { GeminiLiveClient } from '../services/geminiLiveService'
+import {
+  GeminiLiveClient,
+  getEchoGuardEnabled,
+  saveEchoGuardEnabled,
+} from '../services/geminiLiveService'
 
 export type LiveStatus = 'idle' | 'connecting' | 'connected' | 'error'
 export type LiveVoiceMode = 'mentor' | 'discussion' | 'english'
@@ -50,6 +54,7 @@ export interface LiveMentorContextValue {
   isAiSpeaking: boolean
   micLevel: number
   mode: LiveVoiceMode
+  echoGuardEnabled: boolean
   shareCanvasAuto: boolean
   hasCanvasProvider: boolean
   lastSnapshotAt: number | null
@@ -59,9 +64,11 @@ export interface LiveMentorContextValue {
   closeDock: () => void
   setIsExpanded: (expanded: boolean) => void
   setMode: (mode: LiveVoiceMode) => void
+  setEchoGuardEnabled: (enabled: boolean) => void
   setShareCanvasAuto: (enabled: boolean) => void
   connect: (overrideMode?: LiveVoiceMode) => Promise<void>
   disconnect: () => Promise<void>
+  interruptAi: () => void
   toggleMute: () => void
   clearTranscript: () => void
   registerCanvasSnapshotProvider: (provider: CanvasSnapshotProvider | null) => void
@@ -84,6 +91,9 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
   const [isAiSpeaking, setIsAiSpeaking] = useState(false)
   const [micLevel, setMicLevel] = useState(0)
   const [mode, setModeState] = useState<LiveVoiceMode>('mentor')
+  const [echoGuardEnabled, setEchoGuardState] = useState<boolean>(() =>
+    getEchoGuardEnabled(),
+  )
   const [shareCanvasAuto, setShareCanvasAuto] = useState(false)
   const [hasCanvasProvider, setHasCanvasProvider] = useState(false)
   const [lastSnapshotAt, setLastSnapshotAt] = useState<number | null>(null)
@@ -179,6 +189,7 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
       lastRoleRef.current = null
 
       const client = new GeminiLiveClient()
+      client.setEchoGuardEnabled(echoGuardEnabled)
       clientRef.current = client
 
       try {
@@ -216,8 +227,18 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
         clientRef.current = null
       }
     },
-    [appendTranscriptChunk, disconnect, mode],
+    [appendTranscriptChunk, disconnect, echoGuardEnabled, mode],
   )
+
+  const setEchoGuardEnabled = useCallback((enabled: boolean) => {
+    setEchoGuardState(enabled)
+    saveEchoGuardEnabled(enabled)
+    clientRef.current?.setEchoGuardEnabled(enabled)
+  }, [])
+
+  const interruptAi = useCallback(() => {
+    clientRef.current?.interruptAi()
+  }, [])
 
   const setMode = useCallback(
     (nextMode: LiveVoiceMode) => {
@@ -300,6 +321,7 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
         isAiSpeaking,
         micLevel,
         mode,
+        echoGuardEnabled,
         shareCanvasAuto,
         hasCanvasProvider,
         lastSnapshotAt,
@@ -309,9 +331,11 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
         closeDock,
         setIsExpanded,
         setMode,
+        setEchoGuardEnabled,
         setShareCanvasAuto,
         connect,
         disconnect,
+        interruptAi,
         toggleMute,
         clearTranscript,
         registerCanvasSnapshotProvider,
