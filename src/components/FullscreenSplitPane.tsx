@@ -8,9 +8,13 @@ import {
   FileText,
   FolderOpen,
   Loader2,
+  Maximize2,
   PanelLeftClose,
   Target,
   Upload,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react'
 import type { ExplorationSession } from '../engine/sessionTypes'
 import type { AtelierNotebook } from '../services/atelierDb'
@@ -33,6 +37,11 @@ export interface FullscreenSplitPaneProps {
 
 type SplitTab = 'mission' | 'cours' | 'pdf'
 
+interface RenderedRefPage {
+  pageNum: number
+  src: string
+}
+
 export function FullscreenSplitPane({
   activeSession,
   usingChallenge,
@@ -54,22 +63,18 @@ export function FullscreenSplitPane({
   const [pqOpenHint, setPqOpenHint] = useState<Record<string, boolean>>({})
   const [pqOpenIdea, setPqOpenIdea] = useState<Record<string, boolean>>({})
 
-  // Reference PDF state (rendered via pdfjs-dist for reliable iPad/Android display)
+  // Reference PDF / Atelier continuous vertical scroll state
   const pdfFileInputRef = useRef<HTMLInputElement | null>(null)
   const pdfLoadingTaskRef = useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null)
-  const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null)
-  const [pdfName, setPdfName] = useState<string | null>(null)
-  const [pdfPageNum, setPdfPageNum] = useState(1)
-  const [pdfTotalPages, setPdfTotalPages] = useState(0)
-  const [pdfPageImage, setPdfPageImage] = useState<string | null>(null)
-  const [isRenderingPdf, setIsRenderingPdf] = useState(false)
+  const [refTitle, setRefTitle] = useState<string | null>(null)
+  const [refPages, setRefPages] = useState<RenderedRefPage[]>([])
+  const [loadingProgress, setLoadingProgress] = useState<string | null>(null)
   const [pdfError, setPdfError] = useState<string | null>(null)
-
-  // Reference Atelier page state
   const [refNotebookId, setRefNotebookId] = useState<string>('')
-  const [refPageImages, setRefPageImages] = useState<string[]>([])
-  const [refPageIndex, setRefPageIndex] = useState(0)
-  const [isLoadingRefNb, setIsLoadingRefNb] = useState(false)
+
+  // Zoom & Lightbox viewer when tapping a page
+  const [paneZoom, setPaneZoom] = useState<number>(100)
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
 
   useEffect(() => {
     if (!hasMission && tab === 'mission') {
@@ -81,35 +86,8 @@ export function FullscreenSplitPane({
     return () => {
       void pdfLoadingTaskRef.current?.destroy()
       pdfLoadingTaskRef.current = null
-      pdfDocRef.current = null
     }
   }, [])
-
-  const renderPdfPage = async (doc: pdfjsLib.PDFDocumentProxy, pageNum: number) => {
-    setIsRenderingPdf(true)
-    setPdfError(null)
-    try {
-      const page = await doc.getPage(pageNum)
-      const viewport = page.getViewport({ scale: 1.8 })
-      const canvas = document.createElement('canvas')
-      canvas.width = Math.max(1, Math.floor(viewport.width))
-      canvas.height = Math.max(1, Math.floor(viewport.height))
-      const ctx = canvas.getContext('2d')
-      if (!ctx) throw new Error('Canvas 2D indisponible')
-      ctx.fillStyle = '#FFFFFF'
-      ctx.fillRect(0, 0, canvas.width, canvas.height)
-      await page.render({ canvasContext: ctx, viewport, canvas }).promise
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.88)
-      canvas.width = 0
-      canvas.height = 0
-      page.cleanup()
-      setPdfPageImage(dataUrl)
-    } catch {
-      setPdfError('Impossible d’afficher cette page PDF.')
-    } finally {
-      setIsRenderingPdf(false)
-    }
-  }
 
   const handleOpenReferencePdf = async (
     event: React.ChangeEvent<HTMLInputElement>,
@@ -118,354 +96,446 @@ export function FullscreenSplitPane({
     event.target.value = ''
     if (!file) return
     setPdfError(null)
-    setIsRenderingPdf(true)
+    setRefNotebookId('')
+    setRefTitle(file.name)
+    setRefPages([])
+    setLightboxIndex(null)
+    setLoadingProgress('Ouverture du PDF…')
+
     try {
       await pdfLoadingTaskRef.current?.destroy()
       const buffer = await file.arrayBuffer()
       const loadingTask = pdfjsLib.getDocument({ data: buffer })
       pdfLoadingTaskRef.current = loadingTask
       const doc = await loadingTask.promise
-      pdfDocRef.current = doc
-      setPdfName(file.name)
-      setPdfTotalPages(doc.numPages)
-      setPdfPageNum(1)
-      setRefPageImages([])
-      await renderPdfPage(doc, 1)
+      const total = doc.numPages
+      const maxPagesToRender = Math.min(total, 30)
+
+      const renderedList: RenderedRefPage[] = []
+      for (let p = 1; p <= maxPagesToRender; p += 1) {
+        setLoadingProgress(`Chargement page ${p} / ${maxPagesToRender}…`)
+        const page = await doc.getPage(p)
+        const viewport = page.getViewport({ scale: 1.75 })
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.floor(viewport.width))
+        canvas.height = Math.max(1, Math.floor(viewport.height))
+        const ctx = canvas.getContext('2d')
+        if (ctx) {
+          ctx.fillStyle = '#FFFFFF'
+          ctx.fillRect(0, 0, canvas.width, canvas.height)
+          await page.render({ canvasContext: ctx, viewport, canvas }).promise
+          const src = canvas.toDataURL('image/jpeg', 0.86)
+          renderedList.push({ pageNum: p, src })
+          // Progressive update so page 1 appears immediately while rest loads
+          setRefPages([...renderedList])
+        }
+        canvas.width = 0
+        canvas.height = 0
+        page.cleanup()
+      }
+      await loadingTask.destroy()
+      pdfLoadingTaskRef.current = null
     } catch {
       setPdfError('Impossible d’ouvrir ce fichier PDF.')
-      setIsRenderingPdf(false)
+    } finally {
+      setLoadingProgress(null)
     }
-  }
-
-  const handleStepPdfPage = (delta: -1 | 1) => {
-    const doc = pdfDocRef.current
-    if (!doc) return
-    const next = Math.max(1, Math.min(pdfTotalPages, pdfPageNum + delta))
-    if (next === pdfPageNum) return
-    setPdfPageNum(next)
-    void renderPdfPage(doc, next)
   }
 
   const handleLoadRefNotebook = async (notebookId: string) => {
     setRefNotebookId(notebookId)
+    setPdfError(null)
+    setLightboxIndex(null)
     if (!notebookId) {
-      setRefPageImages([])
+      setRefPages([])
+      setRefTitle(null)
       return
     }
-    setIsLoadingRefNb(true)
+    const nb = notebooks.find((n) => n.id === notebookId)
+    setRefTitle(nb?.title ?? 'Cahier Atelier')
+    setRefPages([])
+    setLoadingProgress('Chargement du cahier…')
+
     try {
       const pages = await listPages(notebookId)
-      const rendered: string[] = []
-      for (const pg of pages.slice(0, 12)) {
-        const res = await renderAtelierPageToDataUrl(pg, {
+      const renderedList: RenderedRefPage[] = []
+      for (let i = 0; i < Math.min(pages.length, 24); i += 1) {
+        setLoadingProgress(`Rendu page ${i + 1} / ${pages.length}…`)
+        const res = await renderAtelierPageToDataUrl(pages[i], {
           maxDimension: 1200,
           targetScale: 1.5,
           format: 'jpeg',
           jpegQuality: 0.85,
         })
-        rendered.push(res.dataUrl)
+        renderedList.push({ pageNum: i + 1, src: res.dataUrl })
+        setRefPages([...renderedList])
       }
-      setRefPageImages(rendered)
-      setRefPageIndex(0)
-      setPdfPageImage(null)
-      setPdfName(null)
+    } catch {
+      setPdfError('Impossible de charger ce cahier.')
     } finally {
-      setIsLoadingRefNb(false)
+      setLoadingProgress(null)
     }
   }
 
   return (
-    <aside
-      aria-label="Volet Cours et Consigne"
-      className="flex h-[42dvh] w-full shrink-0 flex-col border-b border-white/15 bg-[#0E1420] md:h-full md:w-[32%] lg:w-[30%] md:border-r md:border-b-0"
-    >
-      {/* En-tête du volet */}
-      <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
-          <BookOpen className="h-4 w-4 shrink-0 text-emerald-400" />
-          <span className="truncate text-xs font-semibold text-slate-100">
-            {activeSession ? activeSession.title : 'Support de référence'}
-          </span>
+    <>
+      <aside
+        aria-label="Volet Cours et Consigne"
+        className="flex h-[42dvh] w-full shrink-0 flex-col border-b border-white/15 bg-[#0E1420] md:h-full md:w-[34%] lg:w-[31%] md:border-r md:border-b-0"
+      >
+        {/* En-tête du volet */}
+        <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3.5 py-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <BookOpen className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span className="truncate text-xs font-semibold text-slate-100">
+              {activeSession ? activeSession.title : 'Support de référence'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            title="Fermer le volet côte à côte"
+            aria-label="Fermer le volet côte à côte"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
+          >
+            <PanelLeftClose className="h-4 w-4" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title="Fermer le volet côte à côte"
-          aria-label="Fermer le volet côte à côte"
-          className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
-        >
-          <PanelLeftClose className="h-4 w-4" />
-        </button>
-      </div>
 
-      {/* Onglets Mission / Cours / PDF Réf */}
-      <div className="flex items-center gap-1 border-b border-white/10 bg-[#0B0F17]/70 p-1.5">
-        {hasMission && (
+        {/* Onglets Mission / Cours / PDF Réf */}
+        <div className="flex items-center gap-1 border-b border-white/10 bg-[#0B0F17]/70 p-1.5">
+          {hasMission && (
+            <button
+              type="button"
+              onClick={() => setTab('mission')}
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                tab === 'mission'
+                  ? 'bg-sky-500/20 text-sky-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Target className="h-3.5 w-3.5" />
+              <span>Mission</span>
+            </button>
+          )}
+          {hasCours && (
+            <button
+              type="button"
+              onClick={() => setTab('cours')}
+              className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                tab === 'cours'
+                  ? 'bg-emerald-500/20 text-emerald-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              <span>Cours</span>
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setTab('mission')}
+            onClick={() => setTab('pdf')}
             className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
-              tab === 'mission'
-                ? 'bg-sky-500/20 text-sky-200'
+              tab === 'pdf'
+                ? 'bg-amber-400/20 text-amber-200'
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            <Target className="h-3.5 w-3.5" />
-            <span>Mission</span>
+            <FileText className="h-3.5 w-3.5" />
+            <span>PDF / Réf</span>
           </button>
-        )}
-        {hasCours && (
-          <button
-            type="button"
-            onClick={() => setTab('cours')}
-            className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
-              tab === 'cours'
-                ? 'bg-emerald-500/20 text-emerald-200'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <BookOpen className="h-3.5 w-3.5" />
-            <span>Cours</span>
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() => setTab('pdf')}
-          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
-            tab === 'pdf'
-              ? 'bg-amber-400/20 text-amber-200'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          <FileText className="h-3.5 w-3.5" />
-          <span>PDF / Réf</span>
-        </button>
-      </div>
+        </div>
 
-      {/* Contenu scrollable */}
-      <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-        {tab === 'mission' && hasMission && activeSession && (
-          <>
-            {missionContent}
+        {/* Contenu scrollable sur toute la hauteur verticale */}
+        <div className="flex-1 overflow-y-auto overscroll-contain p-3">
+          {tab === 'mission' && hasMission && activeSession && (
+            <div className="space-y-4">
+              {missionContent}
 
-            {activeSession.professorQuestions &&
-              activeSession.professorQuestions.length > 0 && (
-                <div className="space-y-2.5 border-t border-white/10 pt-3">
-                  <p className="text-[11px] font-semibold tracking-wide text-sky-300 uppercase">
-                    Questions du cours ({activeSession.professorQuestions.length})
-                  </p>
-                  {activeSession.professorQuestions.map((pq, idx) => (
-                    <div
-                      key={pq.id}
-                      className="space-y-2 rounded-xl border border-white/10 bg-[#131A26] p-3"
-                    >
-                      <p className="text-[10px] font-semibold text-slate-400 uppercase">
-                        Question {idx + 1}
-                      </p>
-                      <MathMarkdown
-                        content={pq.originalQuestion}
-                        className="text-xs text-slate-100"
-                      />
-                      {pq.intermediateSteps.map((st, sIdx) => {
-                        const key = `${pq.id}-${sIdx}`
-                        return (
-                          <div
-                            key={key}
-                            className="space-y-1.5 border-l-2 border-sky-400/30 pl-2.5"
-                          >
-                            <MathMarkdown
-                              content={st.question}
-                              className="text-[11px] text-slate-300"
-                            />
-                            <div className="flex flex-wrap gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setPqOpenHint((p) => ({ ...p, [key]: !p[key] }))
-                                }
-                                className="inline-flex items-center gap-1 rounded bg-[#0B0F17] px-2 py-0.5 text-[10px] text-amber-200 hover:text-amber-100"
-                              >
-                                <ChevronDown className="h-2.5 w-2.5" />
-                                Indice
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setPqOpenIdea((p) => ({ ...p, [key]: !p[key] }))
-                                }
-                                className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-2 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/20"
-                              >
-                                <ChevronDown className="h-2.5 w-2.5" />
-                                Idée clé
-                              </button>
+              {activeSession.professorQuestions &&
+                activeSession.professorQuestions.length > 0 && (
+                  <div className="space-y-2.5 border-t border-white/10 pt-3">
+                    <p className="text-[11px] font-semibold tracking-wide text-sky-300 uppercase">
+                      Questions du cours ({activeSession.professorQuestions.length})
+                    </p>
+                    {activeSession.professorQuestions.map((pq, idx) => (
+                      <div
+                        key={pq.id}
+                        className="space-y-2 rounded-xl border border-white/10 bg-[#131A26] p-3"
+                      >
+                        <p className="text-[10px] font-semibold text-slate-400 uppercase">
+                          Question {idx + 1}
+                        </p>
+                        <MathMarkdown
+                          content={pq.originalQuestion}
+                          className="text-xs text-slate-100"
+                        />
+                        {pq.intermediateSteps.map((st, sIdx) => {
+                          const key = `${pq.id}-${sIdx}`
+                          return (
+                            <div
+                              key={key}
+                              className="space-y-1.5 border-l-2 border-sky-400/30 pl-2.5"
+                            >
+                              <MathMarkdown
+                                content={st.question}
+                                className="text-[11px] text-slate-300"
+                              />
+                              <div className="flex flex-wrap gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPqOpenHint((p) => ({
+                                      ...p,
+                                      [key]: !p[key],
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded bg-[#0B0F17] px-2 py-0.5 text-[10px] text-amber-200 hover:text-amber-100"
+                                >
+                                  <ChevronDown className="h-2.5 w-2.5" />
+                                  Indice
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPqOpenIdea((p) => ({
+                                      ...p,
+                                      [key]: !p[key],
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-2 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/20"
+                                >
+                                  <ChevronDown className="h-2.5 w-2.5" />
+                                  Idée clé
+                                </button>
+                              </div>
+                              {pqOpenHint[key] && (
+                                <div className="rounded bg-amber-400/8 p-2 text-[11px] text-amber-100">
+                                  <MathMarkdown
+                                    content={st.hint}
+                                    className="text-[11px]"
+                                  />
+                                </div>
+                              )}
+                              {pqOpenIdea[key] && (
+                                <div className="rounded bg-emerald-500/8 p-2 text-[11px] text-emerald-100">
+                                  <MathMarkdown
+                                    content={st.keyIdea}
+                                    className="text-[11px]"
+                                  />
+                                </div>
+                              )}
                             </div>
-                            {pqOpenHint[key] && (
-                              <div className="rounded bg-amber-400/8 p-2 text-[11px] text-amber-100">
-                                <MathMarkdown content={st.hint} className="text-[11px]" />
-                              </div>
-                            )}
-                            {pqOpenIdea[key] && (
-                              <div className="rounded bg-emerald-500/8 p-2 text-[11px] text-emerald-100">
-                                <MathMarkdown
-                                  content={st.keyIdea}
-                                  className="text-[11px]"
-                                />
-                              </div>
-                            )}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  ))}
+                          )
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+            </div>
+          )}
+
+          {tab === 'cours' && activeSession && (
+            <div className="space-y-3">
+              {activeSession.sourceDigest && (
+                <div className="rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-3">
+                  <p className="mb-1.5 text-[10px] font-semibold tracking-wide text-emerald-300 uppercase">
+                    Digest du cours (Notations &amp; Données)
+                  </p>
+                  <MathMarkdown
+                    content={activeSession.sourceDigest}
+                    className="text-xs text-slate-200"
+                  />
                 </div>
               )}
-          </>
-        )}
-
-        {tab === 'cours' && activeSession && (
-          <div className="space-y-3">
-            {activeSession.sourceDigest && (
-              <div className="rounded-xl border border-emerald-400/25 bg-emerald-500/8 p-3">
-                <p className="mb-1.5 text-[10px] font-semibold tracking-wide text-emerald-300 uppercase">
-                  Digest du cours (Notations &amp; Données)
+              <div className="rounded-xl border border-white/10 bg-[#131A26] p-3">
+                <p className="mb-1.5 text-[10px] font-semibold tracking-wide text-sky-300 uppercase">
+                  Synthèse scientifique
                 </p>
                 <MathMarkdown
-                  content={activeSession.sourceDigest}
+                  content={activeSession.phenomenonMarkdown}
                   className="text-xs text-slate-200"
                 />
               </div>
-            )}
-            <div className="rounded-xl border border-white/10 bg-[#131A26] p-3">
-              <p className="mb-1.5 text-[10px] font-semibold tracking-wide text-sky-300 uppercase">
-                Synthèse scientifique
-              </p>
-              <MathMarkdown
-                content={activeSession.phenomenonMarkdown}
-                className="text-xs text-slate-200"
-              />
             </div>
-          </div>
-        )}
+          )}
 
-        {tab === 'pdf' && (
-          <div className="space-y-3">
-            <input
-              ref={pdfFileInputRef}
-              type="file"
-              accept="application/pdf,.pdf"
-              onChange={(e) => void handleOpenReferencePdf(e)}
-              className="hidden"
-            />
-            <div className="flex flex-col gap-2">
-              <button
-                type="button"
-                onClick={() => pdfFileInputRef.current?.click()}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-amber-400/35 bg-amber-400/12 px-3 py-2 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-400/20"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                {pdfName ? 'Changer le PDF de référence' : 'Ouvrir un PDF de référence'}
-              </button>
+          {tab === 'pdf' && (
+            <div className="space-y-3">
+              <input
+                ref={pdfFileInputRef}
+                type="file"
+                accept="application/pdf,.pdf"
+                onChange={(e) => void handleOpenReferencePdf(e)}
+                className="hidden"
+              />
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => pdfFileInputRef.current?.click()}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-amber-400/35 bg-amber-400/12 px-3 py-2 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-400/20"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {refTitle && !refNotebookId
+                    ? 'Changer le PDF de référence'
+                    : 'Ouvrir un PDF de référence'}
+                </button>
 
-              {notebooks.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                  <select
-                    value={refNotebookId}
-                    onChange={(e) => void handleLoadRefNotebook(e.target.value)}
-                    className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-[11px] text-slate-200 focus:border-emerald-400/50 focus:outline-none"
-                  >
-                    <option value="">Ou afficher un cahier Atelier…</option>
-                    {notebooks.map((nb) => (
-                      <option key={nb.id} value={nb.id}>
-                        {nb.title}
-                      </option>
+                {notebooks.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <FolderOpen className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    <select
+                      value={refNotebookId}
+                      onChange={(e) => void handleLoadRefNotebook(e.target.value)}
+                      className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-[11px] text-slate-200 focus:border-emerald-400/50 focus:outline-none"
+                    >
+                      <option value="">Ou afficher un cahier Atelier…</option>
+                      {notebooks.map((nb) => (
+                        <option key={nb.id} value={nb.id}>
+                          {nb.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {pdfError && (
+                <p className="rounded-lg border border-rose-400/30 bg-rose-500/10 p-2 text-xs text-rose-200">
+                  {pdfError}
+                </p>
+              )}
+
+              {loadingProgress && (
+                <div className="flex items-center justify-center gap-2 rounded-lg border border-amber-400/20 bg-amber-400/8 py-2 text-xs text-amber-200">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>{loadingProgress}</span>
+                </div>
+              )}
+
+              {/* Contrôle de zoom + liste verticale continue de toutes les pages */}
+              {refPages.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="sticky top-0 z-10 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#0B0F17]/95 px-2.5 py-1.5 text-[11px] backdrop-blur-md">
+                    <span className="truncate font-medium text-slate-300">
+                      {refTitle} ({refPages.length} p.)
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setPaneZoom((z) => Math.max(100, z - 25))}
+                        disabled={paneZoom <= 100}
+                        title="Dézoomer"
+                        className="rounded p-1 text-slate-300 hover:bg-white/10 disabled:opacity-35"
+                      >
+                        <ZoomOut className="h-3.5 w-3.5" />
+                      </button>
+                      <span className="font-mono text-[10px] text-slate-200">
+                        {paneZoom}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPaneZoom((z) => Math.min(200, z + 25))}
+                        disabled={paneZoom >= 200}
+                        title="Zoomer"
+                        className="rounded p-1 text-slate-300 hover:bg-white/10 disabled:opacity-35"
+                      >
+                        <ZoomIn className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <p className="text-center text-[10px] text-slate-500">
+                    Faites défiler verticalement · Touchez une page pour l&apos;ouvrir en grand
+                  </p>
+
+                  <div className="space-y-3 overflow-x-auto pb-4">
+                    {refPages.map((pg, idx) => (
+                      <button
+                        key={pg.pageNum}
+                        type="button"
+                        onClick={() => setLightboxIndex(idx)}
+                        style={{ width: `${paneZoom}%` }}
+                        className="group relative block overflow-hidden rounded-xl border border-white/15 bg-white text-left transition-all hover:border-emerald-400/60"
+                      >
+                        <img
+                          src={pg.src}
+                          alt={`${refTitle ?? 'Document'} page ${pg.pageNum}`}
+                          className="block h-auto w-full object-contain"
+                        />
+                        <span className="absolute top-2 left-2 rounded-md bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-sm">
+                          p.{pg.pageNum}
+                        </span>
+                        <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-black/70 px-2 py-1 text-[10px] font-medium text-emerald-300 opacity-90 backdrop-blur-sm group-hover:bg-emerald-500 group-hover:text-slate-950">
+                          <Maximize2 className="h-3 w-3" />
+                          Agrandir
+                        </span>
+                      </button>
                     ))}
-                  </select>
+                  </div>
                 </div>
               )}
             </div>
+          )}
+        </div>
+      </aside>
 
-            {pdfError && (
-              <p className="rounded-lg border border-rose-400/30 bg-rose-500/10 p-2 text-xs text-rose-200">
-                {pdfError}
-              </p>
-            )}
-
-            {(isRenderingPdf || isLoadingRefNb) && (
-              <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin text-amber-300" />
-                Chargement de la page…
-              </div>
-            )}
-
-            {pdfPageImage && !isRenderingPdf && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs">
-                  <button
-                    type="button"
-                    disabled={pdfPageNum <= 1}
-                    onClick={() => handleStepPdfPage(-1)}
-                    className="rounded p-1 text-slate-300 hover:bg-white/10 disabled:opacity-35"
-                  >
-                    <ChevronLeft className="h-4 w-4" />
-                  </button>
-                  <span className="truncate font-mono text-[11px] text-slate-200">
-                    {pdfName} · {pdfPageNum}/{pdfTotalPages}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={pdfPageNum >= pdfTotalPages}
-                    onClick={() => handleStepPdfPage(1)}
-                    className="rounded p-1 text-slate-300 hover:bg-white/10 disabled:opacity-35"
-                  >
-                    <ChevronRight className="h-4 w-4" />
-                  </button>
-                </div>
-                <img
-                  src={pdfPageImage}
-                  alt={`${pdfName ?? 'PDF'} page ${pdfPageNum}`}
-                  className="w-full rounded-xl border border-white/10 bg-white object-contain"
-                />
-              </div>
-            )}
-
-            {refPageImages.length > 0 && !isLoadingRefNb && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between rounded-lg border border-white/10 bg-[#0B0F17] px-2.5 py-1.5 text-xs">
-                  <button
-                    type="button"
-                    disabled={refPageIndex <= 0}
-                    onClick={() => setRefPageIndex((i) => Math.max(0, i - 1))}
-                    className="rounded p-1 text-slate-300 hover:bg-white/10 disabled:opacity-35"
-                  >
-                    <ChevronLeft className="h-4 w-4" />
-                  </button>
-                  <span className="font-mono text-[11px] text-slate-200">
-                    Page {refPageIndex + 1}/{refPageImages.length}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={refPageIndex >= refPageImages.length - 1}
-                    onClick={() =>
-                      setRefPageIndex((i) =>
-                        Math.min(refPageImages.length - 1, i + 1),
-                      )
-                    }
-                    className="rounded p-1 text-slate-300 hover:bg-white/10 disabled:opacity-35"
-                  >
-                    <ChevronRight className="h-4 w-4" />
-                  </button>
-                </div>
-                <img
-                  src={refPageImages[refPageIndex]}
-                  alt={`Référence page ${refPageIndex + 1}`}
-                  className="w-full rounded-xl border border-white/10 object-contain"
-                />
-              </div>
-            )}
+      {/* Visionneuse plein écran tactile quand on touche une page du volet */}
+      {lightboxIndex !== null && refPages[lightboxIndex] && (
+        <div
+          className="fixed inset-0 z-[80] flex flex-col bg-black/90 p-3 backdrop-blur-md sm:p-5"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Aperçu agrandi de la page de référence"
+        >
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs text-slate-200">
+              <span className="truncate font-semibold">{refTitle}</span>
+              <span className="rounded-md bg-white/10 px-2 py-0.5 font-mono text-[11px]">
+                Page {refPages[lightboxIndex].pageNum} / {refPages.length}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={lightboxIndex <= 0}
+                onClick={() => setLightboxIndex((i) => (i !== null ? Math.max(0, i - 1) : 0))}
+                className="rounded-xl border border-white/15 bg-[#131A26] p-2 text-slate-200 hover:bg-white/10 disabled:opacity-35"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                disabled={lightboxIndex >= refPages.length - 1}
+                onClick={() =>
+                  setLightboxIndex((i) =>
+                    i !== null ? Math.min(refPages.length - 1, i + 1) : 0,
+                  )
+                }
+                className="rounded-xl border border-white/15 bg-[#131A26] p-2 text-slate-200 hover:bg-white/10 disabled:opacity-35"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setLightboxIndex(null)}
+                aria-label="Fermer l'aperçu"
+                className="rounded-xl border border-white/15 bg-[#131A26] p-2 text-slate-200 hover:bg-rose-500/20 hover:text-rose-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
-        )}
-      </div>
-    </aside>
+
+          <div className="flex-1 overflow-auto rounded-xl bg-[#0B0F17] p-2">
+            <img
+              src={refPages[lightboxIndex].src}
+              alt={`Page ${refPages[lightboxIndex].pageNum}`}
+              className="mx-auto h-auto max-h-none w-full max-w-3xl rounded-lg bg-white object-contain shadow-2xl"
+            />
+          </div>
+        </div>
+      )}
+    </>
   )
 }

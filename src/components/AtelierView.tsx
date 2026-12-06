@@ -2090,7 +2090,7 @@ export function AtelierView({
           </button>
 
           {isStampMenuOpen && (
-            <div className="absolute top-10 right-0 z-50 w-72 rounded-2xl border border-white/15 bg-[#0E1420] p-3 shadow-2xl backdrop-blur-md sm:left-0 sm:right-auto">
+            <div className="fixed top-20 left-1/2 z-[65] max-h-[76dvh] w-[min(92vw,340px)] -translate-x-1/2 overflow-y-auto rounded-2xl border border-white/15 bg-[#0E1420] p-3.5 shadow-2xl backdrop-blur-md">
               {/* Bloc Texte / LaTeX rapide */}
               <p className="mb-1.5 text-[11px] font-semibold text-emerald-300 uppercase">
                 Épingler Texte / LaTeX
