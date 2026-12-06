@@ -281,7 +281,7 @@ export function AtelierView({
   const [highlighterSize, setHighlighterSize] = useState<number>(16)
 
   const [shapeType, setShapeType] = useState<ShapeKind>('line')
-  const [penOnly, setPenOnly] = useState(false)
+  const [penOnly, setPenOnly] = useState(true)
   const [showRuler, setShowRuler] = useState(false)
   const [showProtractor, setShowProtractor] = useState(false)
   const [historyState, setHistoryState] = useState<WhiteboardHistoryState>({
