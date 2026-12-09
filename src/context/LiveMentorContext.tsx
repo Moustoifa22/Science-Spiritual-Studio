@@ -96,6 +96,7 @@ export interface LiveMentorContextValue {
   connect: (overrideMode?: LiveVoiceMode, overrideConcept?: ExplorationSession | null) => Promise<void>
   disconnect: () => Promise<void>
   interruptAi: () => void
+  commitUserTurn: () => boolean
   toggleMute: () => void
   clearTranscript: () => void
   registerCanvasSnapshotProvider: (provider: CanvasSnapshotProvider | null) => void
@@ -307,6 +308,10 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
     clientRef.current?.interruptAi()
   }, [])
 
+  const commitUserTurn = useCallback(() => {
+    return clientRef.current?.commitUserTurn() ?? false
+  }, [])
+
   const setMode = useCallback(
     (nextMode: LiveVoiceMode) => {
       setModeState(nextMode)
@@ -406,6 +411,7 @@ export function LiveMentorProvider({ children }: { children: ReactNode }) {
         connect,
         disconnect,
         interruptAi,
+        commitUserTurn,
         toggleMute,
         clearTranscript,
         registerCanvasSnapshotProvider,

@@ -1,4 +1,11 @@
-import { GoogleGenAI, Modality, type LiveServerMessage, type Session } from '@google/genai'
+import {
+  EndSensitivity,
+  GoogleGenAI,
+  Modality,
+  StartSensitivity,
+  type LiveServerMessage,
+  type Session,
+} from '@google/genai'
 import { getApiKey } from './geminiService'
 
 const LIVE_MODEL_STORAGE_KEY = 'tafakkur_gemini_live_model_v1'
@@ -204,6 +211,11 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary)
 }
 
+const NOISE_GATE_RMS = 0.012
+const NOISE_GATE_HANGOVER_MS = 400
+const MAX_CONSECUTIVE_SEND_ERRORS = 3
+const SILENCE_PCM_BASE64 = arrayBufferToBase64(new Int16Array(1600).buffer)
+
 function base64ToInt16Array(base64: string): Int16Array {
   const binary = atob(base64)
   const len = binary.length
@@ -251,6 +263,7 @@ interface ConnectAttemptSpec {
   model: string
   apiVersion: 'v1beta' | 'v1alpha'
   includeTranscriptions: boolean
+  includeAdvancedConfig: boolean
 }
 
 export class GeminiLiveClient {
@@ -262,6 +275,10 @@ export class GeminiLiveClient {
   private activeSources = new Set<AudioBufferSourceNode>()
   private nextPlayTime = 0
   private echoTailUntil = 0
+  private voiceActiveUntil = 0
+  private lastAudioChunkAt = 0
+  private consecutiveSendErrors = 0
+  private turnCompleteCleanupTimer: number | null = null
   private echoGuardEnabled = getEchoGuardEnabled()
   private muted = false
   private isClosing = false
@@ -287,12 +304,45 @@ export class GeminiLiveClient {
     this.echoTailUntil = 0
   }
 
+  private clearTurnCompleteCleanupTimer(): void {
+    if (this.turnCompleteCleanupTimer !== null) {
+      window.clearTimeout(this.turnCompleteCleanupTimer)
+      this.turnCompleteCleanupTimer = null
+    }
+  }
+
   private isPlaybackOrCooldownActive(): boolean {
+    const now = performance.now()
+
+    // Garde-fou anti-deadlock : si l'AudioContext est suspendu/bloqué, tente de le relancer
+    // et ne bloque jamais le micro plus de 1,5 s après le dernier chunk reçu.
+    if (this.playbackCtx && this.playbackCtx.state !== 'running') {
+      void this.playbackCtx.resume()
+      if (this.lastAudioChunkAt > 0 && now - this.lastAudioChunkAt > 1500) {
+        this.stopPlayback()
+        this.echoTailUntil = 0
+        return false
+      }
+    }
+
+    // Garde-fou si un onended navigateur ne s'est pas déclenché après la fin réelle du buffer
+    if (
+      this.activeSources.size > 0 &&
+      this.playbackCtx &&
+      this.playbackCtx.currentTime >= this.nextPlayTime + 0.5 &&
+      this.lastAudioChunkAt > 0 &&
+      now - this.lastAudioChunkAt > 1500
+    ) {
+      this.stopPlayback()
+      this.echoTailUntil = 0
+      return false
+    }
+
     if (this.activeSources.size > 0) return true
     if (this.playbackCtx && this.playbackCtx.currentTime < this.nextPlayTime) {
       return true
     }
-    return performance.now() < this.echoTailUntil
+    return now < this.echoTailUntil
   }
 
   public isConnected(): boolean {
@@ -327,6 +377,22 @@ export class GeminiLiveClient {
         ? {
             inputAudioTranscription: {},
             outputAudioTranscription: {},
+          }
+        : {}),
+      ...(spec.includeAdvancedConfig
+        ? {
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                disabled: false,
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                silenceDurationMs: 550,
+                prefixPaddingMs: 120,
+              },
+            },
+            contextWindowCompression: {
+              slidingWindow: {},
+            },
           }
         : {}),
     }
@@ -391,6 +457,10 @@ export class GeminiLiveClient {
   ): Promise<void> {
     this.callbacks = callbacks
     this.isClosing = false
+    this.voiceActiveUntil = 0
+    this.lastAudioChunkAt = 0
+    this.consecutiveSendErrors = 0
+    this.clearTurnCompleteCleanupTimer()
 
     const apiKey = getApiKey()
     if (!apiKey) {
@@ -412,7 +482,7 @@ export class GeminiLiveClient {
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: false,
           channelCount: 1,
         },
       })
@@ -471,13 +541,14 @@ export class GeminiLiveClient {
       for (const candidateModel of orderedModels.slice(0, 4)) {
         lastModelTried = candidateModel
 
-        // Attempt 1: primary API version with transcriptions enabled
+        // Attempt 1: primary API version with transcriptions + VAD + context compression
         const res1 = await this.trySingleConnect(
           apiKey,
           {
             model: candidateModel,
             apiVersion: primaryVersion,
             includeTranscriptions: true,
+            includeAdvancedConfig: true,
           },
           systemInstruction,
         )
@@ -488,13 +559,14 @@ export class GeminiLiveClient {
         }
         lastDiagnostic = res1.errorDetail || lastDiagnostic
 
-        // Attempt 2: minimal setup (without transcriptions) on 1007 / 1008 or setup rejection
+        // Attempt 2: fallback without VAD / contextWindowCompression (if rejected by model)
         const res2 = await this.trySingleConnect(
           apiKey,
           {
             model: candidateModel,
             apiVersion: primaryVersion,
-            includeTranscriptions: false,
+            includeTranscriptions: true,
+            includeAdvancedConfig: false,
           },
           systemInstruction,
         )
@@ -505,13 +577,14 @@ export class GeminiLiveClient {
         }
         lastDiagnostic = res2.errorDetail || lastDiagnostic
 
-        // Attempt 3: alternate API version (v1alpha <-> v1beta) with minimal setup
+        // Attempt 3: minimal setup (without transcriptions)
         const res3 = await this.trySingleConnect(
           apiKey,
           {
             model: candidateModel,
-            apiVersion: secondaryVersion,
+            apiVersion: primaryVersion,
             includeTranscriptions: false,
+            includeAdvancedConfig: false,
           },
           systemInstruction,
         )
@@ -521,6 +594,24 @@ export class GeminiLiveClient {
           break
         }
         lastDiagnostic = res3.errorDetail || lastDiagnostic
+
+        // Attempt 4: alternate API version (v1alpha <-> v1beta) with minimal setup
+        const res4 = await this.trySingleConnect(
+          apiKey,
+          {
+            model: candidateModel,
+            apiVersion: secondaryVersion,
+            includeTranscriptions: false,
+            includeAdvancedConfig: false,
+          },
+          systemInstruction,
+        )
+        if (res4.session) {
+          this.session = res4.session
+          if (candidateModel !== preferredModel) saveLiveModel(candidateModel)
+          break
+        }
+        lastDiagnostic = res4.errorDetail || lastDiagnostic
       }
 
       if (!this.session) {
@@ -549,16 +640,30 @@ export class GeminiLiveClient {
 
       this.workletNode.port.onmessage = (evt: MessageEvent) => {
         const data = evt.data as { pcm?: ArrayBuffer; rms?: number }
+        const now = performance.now()
+        const rms = typeof data.rms === 'number' ? data.rms : 0
         const blockedByEchoGuard =
           this.echoGuardEnabled && this.isPlaybackOrCooldownActive()
 
+        // Noise Gate avec hangover 400 ms pour ne jamais couper la fin d'un mot
+        if (!this.muted && !blockedByEchoGuard && rms >= NOISE_GATE_RMS) {
+          this.voiceActiveUntil = now + NOISE_GATE_HANGOVER_MS
+        }
+
+        const isVoiceOpen =
+          !this.muted && !blockedByEchoGuard && now <= this.voiceActiveUntil
+
         if (typeof data.rms === 'number') {
-          const normalized =
-            this.muted || blockedByEchoGuard ? 0 : Math.min(1, data.rms * 5.5)
+          const normalized = isVoiceOpen ? Math.min(1, rms * 5.5) : 0
           this.callbacks.onMicLevel?.(normalized)
         }
-        if (data.pcm && !this.muted && !blockedByEchoGuard && this.session) {
-          const base64 = arrayBufferToBase64(data.pcm)
+
+        if (data.pcm && this.session && !this.isClosing) {
+          // Sous le seuil (hors hangover) ou pendant l'anti-écho/mute :
+          // on envoie un silence numérique pur afin que le VAD serveur déclenche immédiatement.
+          const base64 = isVoiceOpen
+            ? arrayBufferToBase64(data.pcm)
+            : SILENCE_PCM_BASE64
           try {
             this.session.sendRealtimeInput({
               audio: {
@@ -566,8 +671,18 @@ export class GeminiLiveClient {
                 mimeType: 'audio/pcm;rate=16000',
               },
             })
-          } catch {
-            // Ignore transient send errors during disconnect
+            this.consecutiveSendErrors = 0
+          } catch (err: unknown) {
+            if (this.isClosing) return
+            this.consecutiveSendErrors += 1
+            if (this.consecutiveSendErrors >= MAX_CONSECUTIVE_SEND_ERRORS) {
+              const detail =
+                err instanceof Error ? err.message : 'Erreur d’envoi WebSocket'
+              this.callbacks.onError?.(
+                `Connexion Live perdue (${detail}). Cliquez sur Reconnecter.`,
+              )
+              void this.disconnect('send_error')
+            }
           }
         }
       }
@@ -618,7 +733,22 @@ export class GeminiLiveClient {
     }
   }
 
+  public commitUserTurn(): boolean {
+    if (!this.session || this.isClosing) return false
+    this.stopPlayback()
+    this.echoTailUntil = 0
+    this.voiceActiveUntil = 0
+    try {
+      this.session.sendRealtimeInput({ audioStreamEnd: true })
+      this.consecutiveSendErrors = 0
+      return true
+    } catch {
+      return false
+    }
+  }
+
   public stopPlayback(): void {
+    this.clearTurnCompleteCleanupTimer()
     for (const source of this.activeSources) {
       try {
         source.stop()
@@ -660,11 +790,32 @@ export class GeminiLiveClient {
 
     if (content.turnComplete) {
       this.callbacks.onTurnComplete?.()
+      // Nettoyage de sécurité si un onended audio n'est pas déclenché par le navigateur
+      this.clearTurnCompleteCleanupTimer()
+      const remainingMs = this.playbackCtx
+        ? Math.max(0, (this.nextPlayTime - this.playbackCtx.currentTime) * 1000)
+        : 0
+      const safetyDelay = Math.min(3500, Math.max(600, Math.round(remainingMs + 500)))
+      this.turnCompleteCleanupTimer = window.setTimeout(() => {
+        this.turnCompleteCleanupTimer = null
+        if (this.activeSources.size > 0) {
+          const ctxStopped =
+            !this.playbackCtx ||
+            this.playbackCtx.state !== 'running' ||
+            this.playbackCtx.currentTime >= this.nextPlayTime - 0.05
+          if (ctxStopped) {
+            this.stopPlayback()
+            this.echoTailUntil = performance.now() + 350
+          }
+        }
+      }, safetyDelay)
     }
   }
 
   private enqueuePcmPlayback(base64Data: string, sampleRate: number): void {
     if (!this.playbackCtx) return
+    this.clearTurnCompleteCleanupTimer()
+    this.lastAudioChunkAt = performance.now()
     if (this.playbackCtx.state === 'suspended') {
       void this.playbackCtx.resume()
     }

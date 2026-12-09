@@ -3,6 +3,7 @@ import {
   Atom,
   BookOpen,
   Compass,
+  Mic,
   PenTool,
   Radio,
   Settings,
@@ -58,7 +59,14 @@ function AppShell() {
     pageId: string
   } | null>(null)
 
-  const { status: liveStatus, openDock } = useLiveMentor()
+  const { status: liveStatus, openDock, connect: connectLive } = useLiveMentor()
+
+  const handleQuickLiveAccess = useCallback(() => {
+    openDock(true)
+    if (liveStatus === 'idle' || liveStatus === 'error') {
+      void connectLive()
+    }
+  }, [connectLive, liveStatus, openDock])
 
   const handleSelectTab = useCallback((tab: TabId) => {
     setActiveTab(tab)
@@ -208,21 +216,21 @@ function AppShell() {
               )
             })}
 
-            {/* Accès global Mentor Live */}
+            {/* Accès direct 1-clic Mentor Live */}
             <div className="pt-2">
               <button
                 type="button"
-                onClick={() => openDock(true)}
-                className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-sm font-medium transition-colors ${
+                onClick={handleQuickLiveAccess}
+                className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-sm font-semibold transition-colors ${
                   isLiveActive
-                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                    : 'border-white/10 bg-[#131A26] text-slate-200 hover:border-emerald-400/35 hover:text-emerald-200'
+                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 shadow-[0_0_16px_rgba(16,185,129,0.2)]'
+                    : 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400/50 hover:bg-emerald-500/18'
                 }`}
               >
                 <span className="flex items-center gap-3">
-                  <Radio
+                  <Mic
                     className={`h-4 w-4 shrink-0 ${
-                      isLiveActive ? 'animate-pulse text-emerald-400' : 'text-emerald-400'
+                      isLiveActive ? 'animate-pulse text-emerald-300' : 'text-emerald-400'
                     }`}
                   />
                   Live
@@ -230,11 +238,11 @@ function AppShell() {
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                     isLiveActive
-                      ? 'bg-emerald-500/25 text-emerald-300'
-                      : 'bg-white/5 text-slate-400'
+                      ? 'bg-emerald-500/30 text-emerald-200'
+                      : 'bg-emerald-500/20 text-emerald-300'
                   }`}
                 >
-                  {isLiveActive ? 'Actif' : 'Voix'}
+                  {isLiveActive ? 'Actif' : '1-clic'}
                 </span>
               </button>
             </div>
@@ -285,16 +293,16 @@ function AppShell() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => openDock(true)}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+              onClick={handleQuickLiveAccess}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
                 isLiveActive
-                  ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
-                  : 'border-white/15 bg-[#131A26] text-slate-200'
+                  ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-200'
+                  : 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200'
               }`}
             >
               <Radio
                 className={`h-3.5 w-3.5 ${
-                  isLiveActive ? 'animate-pulse text-emerald-400' : 'text-emerald-400'
+                  isLiveActive ? 'animate-pulse text-emerald-300' : 'text-emerald-400'
                 }`}
               />
               Live
@@ -376,7 +384,7 @@ function AppShell() {
           aria-label="Navigation mobile"
           className="pb-safe fixed inset-x-0 bottom-0 z-30 border-t border-white/10 bg-[#0E1420]/95 backdrop-blur-md md:hidden"
         >
-          <div className="grid grid-cols-4 px-2 py-1.5">
+          <div className="grid grid-cols-5 px-1.5 py-1.5">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon
               const isActive = activeTab === item.id
@@ -397,6 +405,18 @@ function AppShell() {
                 </button>
               )
             })}
+            <button
+              type="button"
+              onClick={handleQuickLiveAccess}
+              className={`flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[11px] font-semibold transition-colors ${
+                isLiveActive
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'text-emerald-400 hover:bg-emerald-500/10'
+              }`}
+            >
+              <Mic className={`h-5 w-5 ${isLiveActive ? 'animate-pulse' : ''}`} />
+              <span>Live</span>
+            </button>
           </div>
         </nav>
       )}

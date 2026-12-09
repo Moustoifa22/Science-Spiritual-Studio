@@ -17,7 +17,9 @@ import {
   MicOff,
   Phone,
   PhoneOff,
+  Play,
   Radio,
+  RefreshCw,
   Sparkles,
   Trash2,
   Volume2,
@@ -114,6 +116,7 @@ export function LiveMentorDock({
     lastSnapshotAt,
     transcript,
     errorMessage,
+    openDock,
     closeDock,
     setIsExpanded,
     setMode,
@@ -123,6 +126,7 @@ export function LiveMentorDock({
     connect,
     disconnect,
     interruptAi,
+    commitUserTurn,
     toggleMute,
     clearTranscript,
     sendCanvasSnapshotNow,
@@ -166,8 +170,35 @@ export function LiveMentorDock({
     return () => window.clearTimeout(timer)
   }, [lastSnapshotAt])
 
+  // =========================================================================
+  // PILULE FLOTTANTE PERMANENTE (visible sur tous les écrans même déconnecté)
+  // =========================================================================
   if (!isDockOpen && status === 'idle') {
-    return null
+    return (
+      <div className="fixed right-4 bottom-20 z-[60] flex items-center gap-1 rounded-full border border-emerald-400/35 bg-[#0E1420]/95 p-1 shadow-2xl backdrop-blur-md md:bottom-5">
+        <button
+          type="button"
+          onClick={() => openDock(true)}
+          title="Ouvrir le Mentor Live (choix des 4 modes)"
+          className="inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/10"
+        >
+          <Mic className="h-3.5 w-3.5 text-emerald-400" />
+          <span>Live</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            openDock(true)
+            void connect()
+          }}
+          title="Démarrer le Mentor Live en 1 clic"
+          aria-label="Démarrer le Mentor Live"
+          className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-500 text-slate-950 transition-colors hover:bg-emerald-400"
+        >
+          <Play className="h-3.5 w-3.5 fill-current" />
+        </button>
+      </div>
+    )
   }
 
   const isConnected = status === 'connected'
@@ -370,7 +401,7 @@ export function LiveMentorDock({
 
         {isConnected && (
           <>
-            {isAiSpeaking && (
+            {isAiSpeaking ? (
               <button
                 type="button"
                 onClick={interruptAi}
@@ -379,6 +410,16 @@ export function LiveMentorDock({
               >
                 <Hand className="h-3 w-3" />
                 <span>Stop</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => commitUserTurn()}
+                title="Signaler la fin de phrase pour obtenir la réponse immédiatement"
+                className="inline-flex h-7 items-center gap-1 rounded-full border border-sky-400/40 bg-sky-500/20 px-2.5 text-[11px] font-semibold text-sky-200 transition-colors hover:bg-sky-500/30"
+              >
+                <Hand className="h-3 w-3" />
+                <span>Réponds</span>
               </button>
             )}
 
@@ -618,8 +659,17 @@ export function LiveMentorDock({
               onClick={() => void connect()}
               className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
             >
-              <Phone className="h-4 w-4" />
-              Démarrer la session vocale
+              {status === 'error' ? (
+                <>
+                  <RefreshCw className="h-4 w-4" />
+                  Reconnecter
+                </>
+              ) : (
+                <>
+                  <Phone className="h-4 w-4" />
+                  Démarrer la session vocale
+                </>
+              )}
             </button>
           ) : (
             <>
@@ -662,7 +712,7 @@ export function LiveMentorDock({
           )}
         </div>
 
-        {/* Bouton Interrompre immédiat quand l'IA parle (indispensable en mode Haut-parleur) */}
+        {/* Bouton Interrompre (quand l'IA parle) ou Réponds (fin de phrase manuelle si bruit ambiant) */}
         {isConnected && isAiSpeaking && (
           <button
             type="button"
@@ -671,6 +721,18 @@ export function LiveMentorDock({
           >
             <Hand className="h-3.5 w-3.5" />
             <span>Interrompre et parler</span>
+          </button>
+        )}
+
+        {isConnected && !isAiSpeaking && (
+          <button
+            type="button"
+            onClick={() => commitUserTurn()}
+            title="Si un bruit ambiant empêche la détection de fin de phrase, cliquez pour déclencher immédiatement la réponse"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/35 bg-sky-500/12 px-3 py-1.5 text-xs font-semibold text-sky-200 transition-colors hover:bg-sky-500/22"
+          >
+            <Hand className="h-3.5 w-3.5" />
+            <span>Fin de phrase · Réponds</span>
           </button>
         )}
 
@@ -735,17 +797,27 @@ export function LiveMentorDock({
         {errorMessage && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-400/30 bg-rose-500/10 p-2.5 text-[11px] text-rose-200">
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-            <div className="space-y-1">
+            <div className="flex-1 space-y-1.5">
               <p>{errorMessage}</p>
-              {onGoToSettings && (
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={onGoToSettings}
-                  className="font-medium text-amber-300 underline hover:text-amber-200"
+                  onClick={() => void connect()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/25"
                 >
-                  Vérifier Paramètres →
+                  <RefreshCw className="h-3 w-3" />
+                  Reconnecter
                 </button>
-              )}
+                {onGoToSettings && (
+                  <button
+                    type="button"
+                    onClick={onGoToSettings}
+                    className="font-medium text-amber-300 underline hover:text-amber-200"
+                  >
+                    Vérifier Paramètres →
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
