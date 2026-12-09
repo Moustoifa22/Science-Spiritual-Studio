@@ -34,10 +34,15 @@ export const LIVE_MODEL_SUGGESTIONS = [
   'gemini-2.5-flash-native-audio-preview-12-2025',
   'gemini-live-2.5-flash-native-audio',
   'gemini-4-live',
+  'gemini-4-live-translate',
+  'gemini-3.8-live',
+  'gemini-3.8-live-extended-thinking',
+  'gemini-3.5-transcribe-live',
+  'gemini-3.5-live-translate',
+  'gemini-3-flash-live',
 ] as const
 
 const DEPRECATED_INVALID_LIVE_MODELS = new Set([
-  'gemini-3.8-live',
   'gemini-3.5-flash-live',
 ])
 
@@ -518,16 +523,30 @@ export class GeminiLiveClient {
       const pushUnique = (m: string) => {
         if (m && !orderedModels.includes(m)) orderedModels.push(m)
       }
+      const isSpecializedModel = (m: string) => /translate|transcribe/i.test(m)
 
       if (detected.ok && detected.models.length > 0) {
         if (detected.models.includes(preferredModel)) {
           pushUnique(preferredModel)
         }
-        for (const m of detected.models) pushUnique(m)
+        // Priorise les modèles conversationnels Live avant les variantes spécialisées (Translate / Transcribe)
+        for (const m of detected.models) {
+          if (!isSpecializedModel(m)) pushUnique(m)
+        }
+        for (const m of detected.models) {
+          if (isSpecializedModel(m)) pushUnique(m)
+        }
         pushUnique(preferredModel)
       } else {
         pushUnique(preferredModel)
-        for (const m of LIVE_MODEL_SUGGESTIONS) pushUnique(m)
+      }
+
+      // Ajoute le reste de la gamme Live connue en repli sans doublon
+      for (const m of LIVE_MODEL_SUGGESTIONS) {
+        if (!isSpecializedModel(m)) pushUnique(m)
+      }
+      for (const m of LIVE_MODEL_SUGGESTIONS) {
+        if (isSpecializedModel(m)) pushUnique(m)
       }
 
       const primaryVersion: 'v1beta' | 'v1alpha' =
@@ -538,7 +557,7 @@ export class GeminiLiveClient {
       let lastDiagnostic = ''
       let lastModelTried = orderedModels[0] ?? preferredModel
 
-      for (const candidateModel of orderedModels.slice(0, 4)) {
+      for (const candidateModel of orderedModels) {
         lastModelTried = candidateModel
 
         // Attempt 1: primary API version with transcriptions + VAD + context compression
@@ -559,41 +578,44 @@ export class GeminiLiveClient {
         }
         lastDiagnostic = res1.errorDetail || lastDiagnostic
 
-        // Attempt 2: fallback without VAD / contextWindowCompression (if rejected by model)
-        const res2 = await this.trySingleConnect(
-          apiKey,
-          {
-            model: candidateModel,
-            apiVersion: primaryVersion,
-            includeTranscriptions: true,
-            includeAdvancedConfig: false,
-          },
-          systemInstruction,
-        )
-        if (res2.session) {
-          this.session = res2.session
-          if (candidateModel !== preferredModel) saveLiveModel(candidateModel)
-          break
-        }
-        lastDiagnostic = res2.errorDetail || lastDiagnostic
+        // Si le modèle est introuvable (1008) sur la version principale, tente directement la version secondaire
+        if (res1.closeCode !== 1008) {
+          // Attempt 2: fallback without VAD / contextWindowCompression (if rejected by model)
+          const res2 = await this.trySingleConnect(
+            apiKey,
+            {
+              model: candidateModel,
+              apiVersion: primaryVersion,
+              includeTranscriptions: true,
+              includeAdvancedConfig: false,
+            },
+            systemInstruction,
+          )
+          if (res2.session) {
+            this.session = res2.session
+            if (candidateModel !== preferredModel) saveLiveModel(candidateModel)
+            break
+          }
+          lastDiagnostic = res2.errorDetail || lastDiagnostic
 
-        // Attempt 3: minimal setup (without transcriptions)
-        const res3 = await this.trySingleConnect(
-          apiKey,
-          {
-            model: candidateModel,
-            apiVersion: primaryVersion,
-            includeTranscriptions: false,
-            includeAdvancedConfig: false,
-          },
-          systemInstruction,
-        )
-        if (res3.session) {
-          this.session = res3.session
-          if (candidateModel !== preferredModel) saveLiveModel(candidateModel)
-          break
+          // Attempt 3: minimal setup (without transcriptions)
+          const res3 = await this.trySingleConnect(
+            apiKey,
+            {
+              model: candidateModel,
+              apiVersion: primaryVersion,
+              includeTranscriptions: false,
+              includeAdvancedConfig: false,
+            },
+            systemInstruction,
+          )
+          if (res3.session) {
+            this.session = res3.session
+            if (candidateModel !== preferredModel) saveLiveModel(candidateModel)
+            break
+          }
+          lastDiagnostic = res3.errorDetail || lastDiagnostic
         }
-        lastDiagnostic = res3.errorDetail || lastDiagnostic
 
         // Attempt 4: alternate API version (v1alpha <-> v1beta) with minimal setup
         const res4 = await this.trySingleConnect(
